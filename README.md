@@ -8,31 +8,38 @@ engines we know of, implemented in NGN's own code. Version 0.5.0 has a new tree
 search and plays with a larger NGN-trained network embedded in the executable;
 no sidecar is needed.
 
-**How we're doing (December 11, 2026):** on the CCRL 40/15 single-CPU list, the
-top 10 starts at 3610. NGN 0.5.0 is provisionally 3551 ±60 from 48 games: about
-52nd, and roughly 59 Elo short of the top 10. Among engines written in Go it is
-first, ahead of Rodent V 1.2 at 3469 ±18.
+**How we're doing (December 21, 2026):** NGN 0.5.0 is now ranked on CCRL Blitz,
+at 3643 ±15 from 1,028 games: 64th among single-CPU engines. On CCRL 40/15 it is
+provisionally 3548 ±54 from 56 games: about 55th, and roughly 62 Elo short of
+the top 10, which starts at 3610. Among engines written in Go it is first on
+both lists, ahead of Rodent V 1.2.
 
 ## Strength
 
-**CCRL 40/15.** NGN 0.5.0 (1 CPU) is listed at **3551 ±60** from its first 48
-games on the list computed December 11, 2026
-([engine page](https://computerchess.org.uk/ccrl/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.5.0%2064-bit)).
-That is provisional; CCRL ranks an entry once it has 200 games. NGN 0.3.0
-(1 CPU) is ranked **#137 at 3427 ±28** from 227 games
-([engine page](https://computerchess.org.uk/ccrl/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.3.0%2064-bit)).
-NGN is not yet on the CCRL Blitz list.
+**CCRL Blitz.** NGN 0.5.0 (1 CPU) is ranked **#74 at 3643 ±15** from 1,028 games
+on the list computed December 20, 2026
+([engine page](https://computerchess.org.uk/404/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.5.0%2064-bit)).
+That counts each engine once, by its best version. Among single-CPU engines it
+is 64th; the top 10 there starts at 3759.
 
-**Where that is.** Counting each engine once, by its best version, 3551 would
-place NGN about 52nd among single-CPU engines on the 40/15 list (about 66th
+**CCRL 40/15.** NGN 0.5.0 (1 CPU) is listed at **3548 ±54** from its first 56
+games on the list computed December 18, 2026
+([engine page](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.5.0%2064-bit)).
+That is provisional; CCRL ranks an entry once it has 200 games. NGN 0.3.0
+(1 CPU) is ranked **#138-139 at 3430 ±28** from 235 games
+([engine page](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.3.0%2064-bit)).
+
+**Where that is.** Counting each engine once, by its best version, 3548 would
+place NGN about 55th among single-CPU engines on the 40/15 list (about 69th
 counting multi-CPU builds). That is level with 2020's state of the art: on the
 same list Stockfish 11 (January 2020) is 3491 and Stockfish 12 (September 2020,
 the first Stockfish with an NNUE network) is 3542. We're still pushing.
 
-**Go.** NGN is the highest-rated chess engine written in Go on CCRL 40/15. On
-the December 11 list, NGN 0.5.0's 3551 ±60 is ahead of Rodent V 1.2 at
-3469 ±18, and the two error ranges no longer overlap. None of the engines rated
-above NGN is written in Go, as far as their published sources show.
+**Go.** NGN is the highest-rated chess engine written in Go on both CCRL Blitz
+and CCRL 40/15. On Blitz, NGN 0.5.0's 3643 ±15 is ahead of Rodent V 1.2 at
+3542 ±13. On 40/15, its 3548 ±54 is ahead of Rodent V 1.2 at 3469 ±18. The error
+ranges don't overlap on either list. None of the engines rated above NGN is written in Go, as
+far as their published sources show.
 
 **0.5.0 against 0.4.0 (our own testing, 10+0.1, one thread):** +183 Elo [+170, +197] over 1,000 games.
 
@@ -49,8 +56,8 @@ measured **3582 [3542, 3623]**. A longer 120+1 run against three of those
 anchors stopped early at 368 games, at 3629 [3593, 3665].
 
 For scale: CCRL 40/15 ratings run lower than Blitz ratings (Stockfish 19 is
-3648 on 40/15 and 3804 on Blitz). The same kind of local calibration put 0.3.0
-at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3427.
+3649 on 40/15 and 3806 on Blitz). The same kind of local calibration put 0.3.0
+at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3430.
 
 ## 0.5.0 contents
 
