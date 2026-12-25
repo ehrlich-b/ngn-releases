@@ -20,9 +20,7 @@ code in `engine/` and `trainer/`:
 | King map | the mirrored king-bucket layouts common to current engines | 16 buckets, `trainer/kb_maps/kb16.json` |
 | Layers after the inputs | Stockfish 17's `nnue_architecture.h` (GPL-3.0-or-later) | pairwise products, 16 outputs squared and clipped with one skipping to the end, 32, 1; eight sets by piece count, each with a piece-square output; 768 units a side |
 
-The search is NGN's own code and settings built from published ideas. Nearly every
-rule in it is also in Stockfish; [NOTICE](../NOTICE) lists them, the optional
-rules that follow Stockfish 17's source, and the other engines studied for ideas.
+Credits for the search techniques are in [NOTICE](../NOTICE).
 
 Training data for the embedded network, not distributed with NGN (details in
 [TRAINING-DATA.md](TRAINING-DATA.md), method in

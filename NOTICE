@@ -43,18 +43,12 @@ The source also ships trainer/kb_maps/recipe-v2.json, the king-bucket table that
 from Rodent V by Naman Thanki and Pawel Koziol (GPL-3.0,
 LICENSES/Rodent-V-GPL.txt), credited in the 0.5.0 section below.
 
-The search is NGN's own code with its own tuned settings, but its ideas are
-published ones, and nearly every rule in it is also in Stockfish: aspiration
-windows, razoring, reverse futility, null move with verification, ProbCut,
-internal iterative reductions, late-move, futility, history and exchange pruning,
-singular extensions with multicut, late-move reductions, continuation, capture,
-pawn and correction histories, and stopping early by best-move effort.
-engine/v2_history_feedback.go holds an optional set of history rules, off in
-0.6.0, that follows Stockfish 17's search.cpp and uses its constants, and
-V2_ContHistPruneMul, also off, defaults to Stockfish 17's value. Other engines
-read for ideas are Reckless, PlentyChess, Viridithas, Integral, Hobbes,
-pawnocchio, Crownd and those in the search-technique acknowledgements below. The
-sections that follow describe earlier releases, not 0.6.0.
+The search uses published techniques, with credit to the developers of
+Stockfish, Reckless, PlentyChess, Viridithas, Integral, Hobbes, pawnocchio and
+Crownd, and to those in the search-technique acknowledgements below. The history
+rules in engine/v2_history_feedback.go (off by default) follow Stockfish 17's
+search.cpp and use its constants, as does the default of V2_ContHistPruneMul.
+The sections that follow describe earlier releases, not 0.6.0.
 
 NGN 0.5.0 contents (2026-12-02)
 The executable contains NGN engine/inference code, the NGN-trained embedded

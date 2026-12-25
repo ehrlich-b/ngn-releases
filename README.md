@@ -92,8 +92,7 @@ at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3430.
   the PGO build profile, and the release network and parameter profile in
   `engine/candidate_assets/`. Research operations and opponent engines are excluded.
 
-The search uses published chess-programming techniques, nearly all of them also in
-Stockfish, in NGN's own code with its own tuned settings. [NOTICE](NOTICE) and
+The engine uses published chess-programming techniques. [NOTICE](NOTICE) and
 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) carry the credits for this release and
 preserve dated origins and named credits for earlier releases.
 [Release notes](RELEASE-NOTES-v0.6.0.md) describe changes.
