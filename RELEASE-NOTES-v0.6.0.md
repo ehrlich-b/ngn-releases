@@ -1,6 +1,6 @@
 Changes from 0.5.0:
 
-- **New network:** 768 hidden units per side, and it now sees which pieces attack which, and pairs of neighboring pawns. Those two input designs are Stockfish's, credited in NOTICE. NGN's own trainer trained the network from scratch on positions scored by Stockfish and Leela Chess Zero.
+- **New network:** 768 hidden units per side, and it now sees which pieces attack which, and pairs of neighboring pawns. The design, inputs and layers both, is Stockfish's, credited in NOTICE. NGN's own trainer trained the network from scratch on positions scored by Stockfish and Leela Chess Zero.
 - **Syzygy tablebases:** point `SyzygyPath` at your tablebase folder. No tablebase files are included.
 - **Faster:** about 1.5 times as many positions a second as an earlier 0.6.0 build (about 1.4 times on processors without AVX-512).
 - **Search:** more tuning of reductions, pruning and move ordering.
