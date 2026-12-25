@@ -13,21 +13,23 @@ DEFAULT_MAP = tuple(
 )
 
 
-def validate_map(mapping) -> tuple[int, ...]:
+def validate_map(mapping, max_buckets: int = 8) -> tuple[int, ...]:
     if hasattr(mapping, "detach"):
         mapping = mapping.detach().cpu().numpy()
     values = np.asarray(mapping)
     if (values.shape != (64,) or not np.issubdtype(values.dtype, np.integer)
-            or np.any(values < 0) or np.any(values > 7)):
-        raise ValueError("King map must contain 64 integer bucket IDs in [0,7]")
+            or np.any(values < 0) or np.any(values >= max_buckets)):
+        raise ValueError(f"King map must contain 64 integer bucket IDs in [0,{max_buckets - 1}]")
     return tuple(int(value) for value in values)
 
 
-def load_map(name: str = "default") -> tuple[int, ...]:
+def load_map(name: str = "default", max_buckets: int = 8) -> tuple[int, ...]:
     if name == "default":
         return DEFAULT_MAP
-    path = Path(__file__).with_name("kb_maps") / "recipe-v2.json" if name == "recipe-v2" else Path(name)
-    return validate_map(json.loads(path.read_text()))
+    path = Path(name)
+    if name in ("recipe-v2", "kb16", "kb32") and not path.exists():
+        path = Path(__file__).with_name("kb_maps") / f"{name}.json"
+    return validate_map(json.loads(path.read_text()), max_buckets)
 
 
 def feature_indices(position, perspective: int, mapping) -> np.ndarray:

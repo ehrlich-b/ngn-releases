@@ -77,16 +77,28 @@ func (e *SearchEngine) SelectHCEEvaluator() error {
 // The network's pointer is part of model identity, so reloading invalidates TT
 // and every worker's evaluation-dependent history even if the path is unchanged.
 func (e *SearchEngine) SelectNGNN1Evaluator(network *NGNN1Network) error {
+	return e.selectNGNN1Evaluator(network, nil)
+}
+
+func (e *SearchEngine) selectNGNN1Evaluator(network *NGNN1Network, threats *pp3wideThreatWeights) error {
 	if !network.valid() {
 		return fmt.Errorf("NGNN1: invalid network")
 	}
 	e.sessionMu.Lock()
 	defer e.sessionMu.Unlock()
-	e.evaluatorModel = evaluatorModel{identity: evaluatorModelIdentity{
+	if file := network.fileThreats(); file != nil {
+		if threats != nil && threats != file {
+			return fmt.Errorf("NGP2: conflicting T50416 tables")
+		}
+		threats = file
+	}
+	model := evaluatorModel{identity: evaluatorModelIdentity{
 		backend:         evaluatorBackendNGNN1,
 		adapterRevision: evaluatorAdapterRevision,
 		network:         network,
+		pp3wideThreats:  threats,
 	}}
+	e.evaluatorModel = model
 	return nil
 }
 
@@ -111,8 +123,12 @@ const EvaluatorBackendNGNN5Name = "ngnn5"
 const EvaluatorBackendNGNN6Name = "ngnn6"
 const EvaluatorBackendNGNN7Name = "ngnn7"
 const EvaluatorBackendPairedName = "ngn-paired-v1"
+const EvaluatorBackendNGP2Name = "ngn-paired-v2"
 
 func (n *NGNN1Network) backendName() string {
+	if n.ngp2 != nil {
+		return EvaluatorBackendNGP2Name
+	}
 	if n.paired != nil {
 		return EvaluatorBackendPairedName
 	}
@@ -179,7 +195,7 @@ func (e *SearchEngine) EvaluateSelected(pos *Position) (score int, backend strin
 		return 0, "", err
 	}
 	backend = worker.Identity().backendName()
-	if backend == EvaluatorBackendPairedName {
+	if backend == EvaluatorBackendPairedName || backend == EvaluatorBackendNGP2Name {
 		return worker.nnue.evaluatePosition(0, pos, worker.nnue.network), backend, nil
 	}
 	return worker.SearchSTM(pos), backend, nil

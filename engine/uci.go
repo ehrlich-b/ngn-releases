@@ -2,17 +2,22 @@ package engine
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ehrlich-b/ngn/internal/syzygy"
 )
 
 type uciSearchState uint8
@@ -41,6 +46,7 @@ type uciSearchSession struct {
 	root              *Position
 	legalMoves        []Move
 	fallback          Move
+	expired           bool // the clock ran out during setup
 	timeManager       *TimeManager
 	movesPlayed       int
 	lastScore         int
@@ -49,6 +55,8 @@ type uciSearchSession struct {
 	copyPosition      func(*Position) *Position
 	ownBook           bool
 	configuredThreads int
+	searchV2          bool
+	rootSearch        rootSearchOptions
 
 	outputMu sync.Mutex
 	suppress atomic.Bool
@@ -135,6 +143,8 @@ type UCIEngine struct {
 	startupOwnBook          bool
 	researchEvaluatorLocked bool
 	ownBook                 bool
+	syzygy                  syzygyOptions
+	multiPV                 int
 	embeddedNet             *NGNN1Network
 	advertiseTunables       bool
 
@@ -204,6 +214,8 @@ func NewUCIEngine() *UCIEngine {
 		ownBook:                 false,
 		startupOwnBook:          false,
 		advertiseTunables:       os.Getenv("NGN_TUNABLES") == "1",
+		multiPV:                 1,
+		syzygy:                  syzygyOptions{probeDepth: 1, rule50: true, probeLimit: 7},
 	}
 }
 
@@ -308,6 +320,8 @@ func (uci *UCIEngine) Run(input io.Reader, output io.Writer) {
 	// the output channel; hand the wrapped writer to all command handlers.
 	out := &syncWriter{w: output}
 	scanner := bufio.NewScanner(input)
+	// A position command carries the whole game, about six bytes a ply.
+	scanner.Buffer(make([]byte, 64<<10), 16<<20)
 
 	for scanner.Scan() {
 		command := strings.TrimSpace(scanner.Text())
@@ -337,11 +351,15 @@ func (uci *UCIEngine) Run(input io.Reader, output io.Writer) {
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		uci.sendUCIMessage(out, "info string error reading input: "+err.Error())
+	}
+
 	// The loop has ended (quit command or input EOF): stop and JOIN any in-flight
 	// search so the search goroutine never outlives Run. This is what makes
 	// process-level tests race-clean — no output write or shared-state mutation
 	// happens after Run returns.
-	uci.joinSearch(true)
+	uci.handleQuit(out)
 }
 
 // handleCommand processes UCI commands
@@ -362,7 +380,7 @@ func (uci *UCIEngine) handleCommand(command string, output io.Writer) (quit bool
 	case "isready":
 		uci.handleIsReady(output)
 	case "getoption":
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		if len(args) >= 2 && strings.EqualFold(args[0], "name") {
 			name := strings.Join(args[1:], " ")
 			if reportEmbeddedNetSHA256 && strings.EqualFold(name, "EvalFileSHA256") {
@@ -376,9 +394,15 @@ func (uci *UCIEngine) handleCommand(command string, output io.Writer) (quit bool
 				}
 			}
 		}
+		if len(args) >= 2 {
+			if frozen, ok := frozenOption(strings.Join(args[1:], " ")); ok {
+				uci.sendUCIMessage(output, frozenOptionError(frozen))
+				return
+			}
+		}
 		uci.sendUCIMessage(output, "info string error getoption requires a numeric search option name")
 	case "setoption":
-		uci.handleSetOption(args, output)
+		uci.handleSetOption(keepOptionValue(command, args), output)
 	case "register":
 		uci.handleRegister(args, output)
 	case "ucinewgame":
@@ -392,6 +416,7 @@ func (uci *UCIEngine) handleCommand(command string, output io.Writer) (quit bool
 	case "ponderhit":
 		uci.handlePonderHit(output)
 	case "eval":
+		uci.joinSearch(false)
 		uci.handleEvalDiagnostic(output, len(args) == 1 && args[0] == "file")
 	case "quit":
 		uci.handleQuit(output)
@@ -410,6 +435,7 @@ func (uci *UCIEngine) handleUCI(output io.Writer) {
 	name, version, author := uci.engineName, uci.version, uci.engineAuthor
 	evalFileDefault := uci.startupDefaults.file
 	useNNUEDefault := uci.startupDefaults.useNNUE
+	wideDefault := uci.startupDefaults.pp3wideThreats
 	ownBookDefault := uci.startupOwnBook
 	uci.lifecycleMu.Unlock()
 	uci.sendUCIMessage(output, fmt.Sprintf("id name %s %s", name, version))
@@ -421,6 +447,11 @@ func (uci *UCIEngine) handleUCI(output io.Writer) {
 	// Engine options (we can add more later)
 	uci.sendUCIMessage(output, "option name Hash type spin default 128 min 1 max 1024")
 	uci.sendUCIMessage(output, "option name Threads type spin default 1 min 1 max 64")
+	uci.sendUCIMessage(output, "option name MultiPV type spin default 1 min 1 max 64")
+	uci.sendUCIMessage(output, "option name SyzygyPath type string default <empty>")
+	uci.sendUCIMessage(output, "option name SyzygyProbeDepth type spin default 1 min 1 max 100")
+	uci.sendUCIMessage(output, "option name Syzygy50MoveRule type check default true")
+	uci.sendUCIMessage(output, "option name SyzygyProbeLimit type spin default 7 min 0 max 7")
 	uci.sendUCIMessage(output, "option name Move Overhead type spin default 100 min 0 max 5000")
 	uci.sendUCIMessage(output, fmt.Sprintf("option name W2ScoreTime type spin default %d min 0 max 1", acceptedOptionDefaults["W2ScoreTime"]))
 	uci.sendUCIMessage(output, fmt.Sprintf("option name OwnBook type check default %t", ownBookDefault))
@@ -433,6 +464,8 @@ func (uci *UCIEngine) handleUCI(output io.Writer) {
 		uci.sendUCIMessage(output, "option name EvalPost type combo default raw var raw var sf17")
 	}
 	uci.sendUCIMessage(output, fmt.Sprintf("option name UseNNUE type check default %t", useNNUEDefault))
+
+	uci.sendUCIMessage(output, fmt.Sprintf("option name PP3WideThreats type check default %t", wideDefault))
 
 	// Search tunables are always settable. Advertise them for diagnostics on request.
 	if uci.advertiseTunables {
@@ -461,6 +494,11 @@ func (uci *UCIEngine) handleDebug(args []string, output io.Writer) {
 
 // handleIsReady responds to isready command
 func (uci *UCIEngine) handleIsReady(output io.Writer) {
+	// Allocate the hash table here, not in the first go, where it costs clock
+	// time. During a search it exists, and readyok must not wait.
+	if !uci.isSearching() {
+		uci.searcher.PrepareHash()
+	}
 	uci.sendUCIMessage(output, "readyok")
 }
 
@@ -489,12 +527,36 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 
 	// Handle specific options
 	switch strings.ToLower(optionName) {
+	case "syzygypath":
+		if optionValue == "<empty>" {
+			optionValue = ""
+		}
+		tables := syzygy.Open(optionValue)
+		uci.updateSyzygy(func(options *syzygyOptions) {
+			options.tables.Close()
+			options.tables = tables
+		})
+	case "syzygyprobedepth":
+		value, err := strconv.Atoi(optionValue)
+		if err == nil && value >= 1 && value <= 100 {
+			uci.updateSyzygy(func(options *syzygyOptions) { options.probeDepth = value })
+		}
+	case "syzygy50moverule":
+		switch strings.ToLower(optionValue) {
+		case "true", "false":
+			uci.updateSyzygy(func(options *syzygyOptions) { options.rule50 = strings.EqualFold(optionValue, "true") })
+		}
+	case "syzygyprobelimit":
+		value, err := strconv.Atoi(optionValue)
+		if err == nil && value >= 0 && value <= 7 {
+			uci.updateSyzygy(func(options *syzygyOptions) { options.probeLimit = value })
+		}
 	case "w2scoretime":
 		value, err := strconv.Atoi(optionValue)
 		if err != nil || value < 0 || value > 1 {
 			break
 		}
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		uci.lifecycleMu.Lock()
 		uci.timeManager.scoreTime.enabled = value == 1
 		uci.lifecycleMu.Unlock()
@@ -503,7 +565,7 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 		if err != nil || milliseconds < minMoveOverheadMilliseconds || milliseconds > maxMoveOverheadMilliseconds {
 			break
 		}
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		uci.lifecycleMu.Lock()
 		err = uci.timeManager.SetMoveOverhead(milliseconds)
 		uci.lifecycleMu.Unlock()
@@ -515,12 +577,11 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 		if err != nil {
 			break
 		}
-		if mb < 1 {
-			mb = 1
-		} else if mb > 1024 {
-			mb = 1024
+		if clamped := min(max(mb, MinHashMB), MaxHashMB); clamped != mb {
+			uci.sendUCIMessage(output, fmt.Sprintf("info string Hash %d is outside %d..%d MB; using %d", mb, MinHashMB, MaxHashMB, clamped))
+			mb = clamped
 		}
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		if err := uci.searcher.ResizeHash(mb); err != nil {
 			panic(err)
 		}
@@ -529,7 +590,7 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 		if err != nil || validateThreadCount(count) != nil {
 			break
 		}
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		if err := uci.searcher.ConfigureThreads(count); err != nil {
 			panic(err)
 		}
@@ -540,16 +601,26 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 			update(count)
 		}
 		uci.sendUCIMessage(output, fmt.Sprintf("info string threads configured %d effective %d", count, count))
+	case "multipv":
+		count, err := strconv.Atoi(optionValue)
+		if err != nil || count < 1 || count > 64 {
+			break
+		}
+		uci.joinSearch(false)
+		uci.lifecycleMu.Lock()
+		uci.multiPV = count
+		uci.lifecycleMu.Unlock()
 	case "ownbook":
 		normalized := strings.ToLower(strings.TrimSpace(optionValue))
 		if normalized != "true" && normalized != "false" {
 			return
 		}
-		uci.joinSearch(true)
+		uci.joinSearch(false)
 		uci.lifecycleMu.Lock()
 		uci.ownBook = normalized == "true"
 		uci.lifecycleMu.Unlock()
 	case "evalbackend":
+		uci.joinSearch(false)
 		if uci.researchEvaluatorIsLocked() {
 			uci.sendEvalOptionError(output, "research startup evaluator is locked")
 			return
@@ -557,33 +628,50 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 		uci.handleEvalBackendOption(optionValue, output)
 		return
 	case "evalfile":
+		uci.joinSearch(false)
 		uci.handleEvalFileOption(optionValue, output)
 		return
 	case "evalspec":
+		uci.joinSearch(false)
 		if !reportEmbeddedNetSHA256 {
 			uci.handleEvalSpecOption(optionValue, output)
 			return
 		}
 	case "evalscalepct", "evalpost":
+		uci.joinSearch(false)
 		if sf17Available {
 			uci.handleSF17Option(strings.ToLower(optionName), optionValue, output)
 			return
 		}
+	case "pp3widethreats":
+		uci.joinSearch(false)
+		uci.handlePP3WideThreatsOption(optionValue, output)
+		return
+
 	case "usennue":
+		uci.joinSearch(false)
 		uci.handleUseNNUEOption(optionValue, output)
 		return
 	default:
+		if frozen, ok := frozenOption(optionName); ok {
+			uci.sendUCIMessage(output, frozenOptionError(frozen))
+			return
+		}
 		if isTunableParam(optionName) {
-			uci.joinSearch(true)
+			uci.joinSearch(false)
 			oldQChecks := W2QChecks
 			oldProbCut, oldFailSoft := ProbCutV2, FailSoft
 			oldNNUERule50, oldCorrBoundGuard := NNUERule50, CorrBoundGuard
 			oldEvalStackRaw, oldTTRule50Guard, oldQPVTTCut, oldQNoStalemate := EvalStackRaw, TTRule50Guard, QPVTTCut, QNoStalemate
 			oldMaterialScale, oldMaterialBase, oldMaterialDivisor := W2MaterialScale, W2MaterialBase, W2MaterialDivisor
 			oldSelectivity := searchSelectivitySettings()
+			oldNGP2Post := ngp2EvalPostSettings()
+			oldHistory, oldPrune, oldDepth := v2BundleHistory, v2BundlePrune, v2BundleDepth
 			setTunableParam(optionName, optionValue)
-			if W2MaterialScale != oldMaterialScale || W2MaterialBase != oldMaterialBase || W2MaterialDivisor != oldMaterialDivisor ||
-				NNUERule50 != oldNNUERule50 || CorrBoundGuard != oldCorrBoundGuard {
+			if v2BundleHistory != oldHistory || v2BundlePrune != oldPrune || v2BundleDepth != oldDepth ||
+				W2MaterialScale != oldMaterialScale || W2MaterialBase != oldMaterialBase || W2MaterialDivisor != oldMaterialDivisor ||
+				NNUERule50 != oldNNUERule50 || CorrBoundGuard != oldCorrBoundGuard ||
+				(oldNGP2Post != ngp2EvalPostSettings() && uci.evaluatorConfigSnapshot().backendName() == EvaluatorBackendNGP2Name) {
 				// Bounds and correction histories depend on the evaluation and learning policies.
 				uci.searcher.NewGame()
 			} else if W2QChecks != oldQChecks || ProbCutV2 != oldProbCut || FailSoft != oldFailSoft || searchSelectivitySettings() != oldSelectivity ||
@@ -600,12 +688,34 @@ func (uci *UCIEngine) handleSetOption(args []string, output io.Writer) {
 	}
 }
 
+func (uci *UCIEngine) updateSyzygy(update func(*syzygyOptions)) {
+	uci.joinSearch(false)
+	uci.lifecycleMu.Lock()
+	update(&uci.syzygy)
+	uci.lifecycleMu.Unlock()
+	uci.searcher.ClearHash()
+}
+
 func searchSelectivitySettings() [13]int {
 	return [13]int{
 		nmpAllNodes, nmpSurplus, nmpSurplusDivisor, nmpSurplusCap, nmpVerifyDepth,
 		iirV2, iirV2TTDepthOffset, multiCut, multiCutCutReduction, multiCutTTReduction,
 		razor, razorMargin, razorMaxDepth,
 	}
+}
+
+// frozenOption reports whether name is an option this build compiled to a constant.
+func frozenOption(name string) (string, bool) {
+	for _, frozen := range v2FrozenOptions {
+		if strings.EqualFold(frozen, name) {
+			return frozen, true
+		}
+	}
+	return "", false
+}
+
+func frozenOptionError(name string) string {
+	return "info string error: " + name + " is fixed in this build; rebuild with the ngn_tune tag"
 }
 
 func isTunableParam(name string) bool {
@@ -652,10 +762,13 @@ func (uci *UCIEngine) handleRegister(args []string, output io.Writer) {
 
 // handleNewGame handles ucinewgame command
 func (uci *UCIEngine) handleNewGame(output io.Writer) {
-	uci.joinSearch(true)
+	uci.joinSearch(false)
 	uci.position = newUCIStartingPosition()
 	// Clear game-scoped TT and histories. Same-model HCE full and pawn caches stay warm.
 	uci.searcher.NewGame()
+	// The hash table is on the Go heap, so the next collection is not due until
+	// the heap doubles: without this, each game's garbage adds up to that point.
+	runtime.GC()
 
 	// Reset game state
 	uci.movesPlayed = 0
@@ -673,47 +786,60 @@ func (uci *UCIEngine) handleNewGame(output io.Writer) {
 
 // handlePosition handles position setup
 func (uci *UCIEngine) handlePosition(args []string, output io.Writer) {
+	uci.joinSearch(false)
 	if len(args) == 0 {
+		uci.positionError(output, "expected startpos or fen")
 		return
 	}
-	uci.joinSearch(true)
 
 	switch args[0] {
 	case "startpos":
 		uci.position = newUCIStartingPosition()
 		args = args[1:] // Remove "startpos"
 	case "fen":
-		if len(args) < 7 { // Need at least "fen" + 6 FEN parts
-			if uci.debugMode {
-				fmt.Fprintf(output, "info string invalid FEN command\n")
-			}
+		end := slices.Index(args, "moves")
+		if end < 0 {
+			end = len(args)
+		}
+		fields := slices.Clone(args[1:end])
+		if len(fields) < 4 {
+			uci.positionError(output, "a FEN needs at least four fields")
 			return
 		}
-
-		// Join FEN parts (positions 1-6 after "fen")
-		fenString := strings.Join(args[1:7], " ")
-		pos, err := ParseFEN(fenString)
+		// The halfmove clock and the move number may be left out.
+		if len(fields) == 4 {
+			fields = append(fields, "0")
+		}
+		if len(fields) == 5 {
+			fields = append(fields, "1")
+		}
+		fields[4], fields[5] = moveCounter(fields[4], "0", 100), moveCounter(fields[5], "1", 1<<30)
+		pos, err := playableFEN(fields[:6])
 		if err != nil {
-			if uci.debugMode {
-				fmt.Fprintf(output, "info string FEN parse error: %v\n", err)
-			}
+			uci.positionError(output, "%v", err)
 			return
 		}
 		uci.position = pos
-		args = args[7:] // Remove "fen" and FEN string
+		args = args[end:] // Keep "moves" and what follows
+	default:
+		uci.positionError(output, "expected startpos or fen, got %q", args[0])
+		return
 	}
+
+	// Without moves there is no last move; the one from the position before says nothing about this one.
+	// The count of moves played stays: a GUI that sends every position without moves gives the clock no other
+	// sign of how far the game is.
+	uci.searcher.SetLastMovePlayed(EmptyMove)
 
 	// Handle moves if present
 	if len(args) >= 2 && args[0] == "moves" {
 		moves := args[1:]
-		uci.movesPlayed = 0                       // Reset move counter
-		uci.searcher.SetLastMovePlayed(EmptyMove) // Reset last move for new position
+		uci.movesPlayed = 0
 		for _, moveStr := range moves {
 			move, err := ParseAlgebraicMove(moveStr, uci.position)
 			if err != nil {
-				if uci.debugMode {
-					fmt.Fprintf(output, "info string invalid move: %s (%v)\n", moveStr, err)
-				}
+				// The position stays after the legal moves before this one.
+				uci.positionError(output, "illegal move %s after %d moves (%v)", moveStr, uci.movesPlayed, err)
 				return
 			}
 
@@ -728,16 +854,62 @@ func (uci *UCIEngine) handlePosition(args []string, output io.Writer) {
 
 // SearchParams holds parameters for the search
 type SearchParams struct {
-	Depth     int
-	Nodes     uint64
-	MoveTime  int // milliseconds
-	WhiteTime int // milliseconds
-	BlackTime int // milliseconds
-	WhiteInc  int // milliseconds increment
-	BlackInc  int // milliseconds increment
-	MovesToGo int
-	Infinite  bool
-	Ponder    bool
+	Depth       int
+	Nodes       uint64
+	MoveTime    int // milliseconds
+	WhiteTime   int // milliseconds
+	BlackTime   int // milliseconds
+	WhiteInc    int // milliseconds increment
+	BlackInc    int // milliseconds increment
+	MovesToGo   int
+	Infinite    bool
+	Ponder      bool
+	SearchMoves []string // nil when searchmoves was omitted
+	// HasClock and HasMoveTime record that the limit was given: a clock that has
+	// reached zero is still a limit.
+	HasClock    bool
+	HasMoveTime bool
+}
+
+func (p SearchParams) clocked() bool { return p.HasClock || p.HasMoveTime }
+
+// limitByNodesOrNothing marks the searches that only "stop" or a node budget end.
+func (p *SearchParams) limitByNodesOrNothing() {
+	// Fixed-node searches retain the one-thread policy: without another limit,
+	// only the explicit node budget ends the search.
+	if p.Nodes > 0 && p.Depth == 0 && !p.clocked() {
+		p.Infinite = true
+	}
+	// A bare "go" (no limit at all) searches until "stop", as UCI expects; it used to answer at once with no search.
+	// "depth 0" and "nodes 0" are no limit; "movetime 0" and "wtime 0" are a limit of nothing.
+	if p.Nodes == 0 && p.Depth == 0 && !p.clocked() {
+		p.Infinite = true
+	}
+}
+
+// ignoreSpentClock drops the clock when the side to move's is zero and the go
+// also has a depth or node limit: the zero counts as not sent.
+func (p *SearchParams) ignoreSpentClock(whiteToMove bool) {
+	mine := p.BlackTime
+	if whiteToMove {
+		mine = p.WhiteTime
+	}
+	if mine == 0 && p.HasClock && (p.Depth > 0 || p.Nodes > 0) {
+		p.HasClock, p.WhiteTime, p.BlackTime = false, 0, 0
+		p.limitByNodesOrNothing()
+	}
+}
+
+// maxClockMilliseconds keeps a clock inside the range of time.Duration.
+const maxClockMilliseconds = 1 << 40
+
+// parseClock reads a time or increment in milliseconds. A negative value is
+// zero and one too large to store is the maximum.
+func parseClock(s string, value *int) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err == nil || errors.Is(err, strconv.ErrRange) {
+		*value = int(min(max(n, 0), maxClockMilliseconds))
+	}
 }
 
 func parseSearchParams(args []string) SearchParams {
@@ -751,6 +923,7 @@ func parseUCIGo(args []string) (SearchParams, bool) {
 	params := SearchParams{}
 	explicitInfinite := false
 	mateDepth := 0
+	readingSearchMoves := false
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "depth":
@@ -769,37 +942,30 @@ func parseUCIGo(args []string) (SearchParams, bool) {
 			}
 		case "movetime":
 			if i+1 < len(args) {
-				if value, err := strconv.Atoi(args[i+1]); err == nil {
-					params.MoveTime = value
-				}
+				parseClock(args[i+1], &params.MoveTime)
+				params.HasMoveTime = true
 				i++
 			}
 		case "wtime":
 			if i+1 < len(args) {
-				if value, err := strconv.Atoi(args[i+1]); err == nil {
-					params.WhiteTime = value
-				}
+				parseClock(args[i+1], &params.WhiteTime)
+				params.HasClock = true
 				i++
 			}
 		case "btime":
 			if i+1 < len(args) {
-				if value, err := strconv.Atoi(args[i+1]); err == nil {
-					params.BlackTime = value
-				}
+				parseClock(args[i+1], &params.BlackTime)
+				params.HasClock = true
 				i++
 			}
 		case "winc":
 			if i+1 < len(args) {
-				if value, err := strconv.Atoi(args[i+1]); err == nil {
-					params.WhiteInc = value
-				}
+				parseClock(args[i+1], &params.WhiteInc)
 				i++
 			}
 		case "binc":
 			if i+1 < len(args) {
-				if value, err := strconv.Atoi(args[i+1]); err == nil {
-					params.BlackInc = value
-				}
+				parseClock(args[i+1], &params.BlackInc)
 				i++
 			}
 		case "movestogo":
@@ -814,6 +980,12 @@ func parseUCIGo(args []string) (SearchParams, bool) {
 			explicitInfinite = true
 		case "ponder":
 			params.Ponder = true
+		case "searchmoves":
+			if params.SearchMoves == nil {
+				params.SearchMoves = []string{}
+			}
+			readingSearchMoves = true
+			continue
 		case "mate":
 			// "mate N" (find a mate in N moves) runs as a 2N-ply depth limit unless a depth is also given.
 			if i+1 < len(args) {
@@ -822,22 +994,32 @@ func parseUCIGo(args []string) (SearchParams, bool) {
 				}
 				i++
 			}
+		default:
+			if readingSearchMoves {
+				params.SearchMoves = append(params.SearchMoves, args[i])
+			}
+			continue
 		}
+		readingSearchMoves = false
 	}
 	if params.Depth == 0 && mateDepth > 0 {
 		params.Depth = mateDepth
 	}
 
-	// Fixed-node searches retain the one-thread policy: without another limit,
-	// only the explicit node budget ends the search.
-	if params.Nodes > 0 && params.Depth == 0 && params.MoveTime == 0 &&
-		params.WhiteTime == 0 && params.BlackTime == 0 {
-		params.Infinite = true
+	// A GUI may fill unused fields with zero, so a zero clock or movetime is a
+	// limit only when there is no other one.
+	if params.Depth > 0 || params.Nodes > 0 || explicitInfinite || params.MoveTime > 0 {
+		if params.WhiteTime == 0 && params.BlackTime == 0 {
+			params.HasClock = false
+		}
 	}
-	// A bare "go" (no limit at all) searches until "stop", as UCI expects; it used to answer at once with no search.
-	if params.Nodes == 0 && params.Depth == 0 && params.MoveTime == 0 && params.WhiteTime == 0 && params.BlackTime == 0 {
-		params.Infinite = true
+	if params.Depth > 0 || params.Nodes > 0 || explicitInfinite || params.WhiteTime > 0 || params.BlackTime > 0 {
+		if params.MoveTime == 0 {
+			params.HasMoveTime = false
+		}
 	}
+
+	params.limitByNodesOrNothing()
 	return params, explicitInfinite
 }
 
@@ -871,6 +1053,11 @@ func (uci *UCIEngine) beginSearchSession(receivedAt time.Time, params SearchPara
 		copyPosition:      uci.copyPosition,
 		ownBook:           uci.ownBook,
 		configuredThreads: uci.searcher.ThreadCount(),
+		searchV2:          SearchV2 != 0,
+	}
+	if session.searchV2 {
+		session.rootSearch.multiPV = uci.multiPV
+		session.rootSearch.syzygy = uci.syzygy
 	}
 	if params.Ponder && !explicitInfinite {
 		session.ponderHit = make(chan struct{})
@@ -914,6 +1101,9 @@ func (uci *UCIEngine) handleGo(args []string, output io.Writer) {
 	receivedAt := uci.nowTime()
 	uci.debugLogger.Printf("handleGo called with args: %v", args)
 	params, explicitInfinite := parseUCIGo(args)
+	// Every go gets one bestmove: the session before this one may still be retiring after its bestmove, or still be searching.
+	uci.joinSearch(false)
+	params.ignoreSpentClock(uci.position.Turn() == White)
 	session, accepted := uci.beginSearchSession(receivedAt, params, explicitInfinite)
 	if !accepted {
 		uci.debugLogger.Println("Already searching, returning")
@@ -941,6 +1131,7 @@ func (uci *UCIEngine) emitThreadReceipt(session *uciSearchSession, output io.Wri
 func (uci *UCIEngine) runSearchSession(session *uciSearchSession, output io.Writer) {
 	defer uci.finishSearchSession(session)
 	sessionOutput := &uciSessionWriter{session: session, w: output}
+	session.rootSearch.startV2EvalCheck(sessionOutput)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			originalStack := string(debug.Stack())
@@ -966,12 +1157,12 @@ func (uci *UCIEngine) runSearchSession(session *uciSearchSession, output io.Writ
 
 	if !uci.prepareSearchSession(session, sessionOutput) {
 		uci.emitThreadReceipt(session, sessionOutput, 1)
-		uci.publishSearchResult(session, output, session.fallback, 0)
+		uci.publishSearchResult(session, output, session.fallback, 0, nil)
 		return
 	}
 	if !uci.markSearchRunning(session) {
 		uci.emitThreadReceipt(session, sessionOutput, 1)
-		uci.publishSearchResult(session, output, session.fallback, 0)
+		uci.publishSearchResult(session, output, session.fallback, 0, nil)
 		return
 	}
 	uci.searchSession(session, sessionOutput, output)
@@ -989,6 +1180,20 @@ func (uci *UCIEngine) prepareSearchSession(session *uciSearchSession, output io.
 	// Establish a legal fallback before cloning or evaluator/search setup. The
 	// command loop cannot mutate rootSource until it has cancelled and joined us.
 	session.legalMoves = GenerateLegalMoves(session.rootSource)
+	if session.searchV2 && session.params.SearchMoves != nil {
+		var allowed []Move
+		for _, move := range session.legalMoves {
+			if slices.Contains(session.params.SearchMoves, move.ToString()) {
+				allowed = append(allowed, move)
+			}
+		}
+		if len(allowed) > 0 {
+			session.rootSearch.moves = allowed
+			session.legalMoves = allowed
+		} else {
+			uci.sendUCIMessage(output, "info string searchmoves contains no legal moves; searching all moves")
+		}
+	}
 	if len(session.legalMoves) > 0 {
 		session.fallback = session.legalMoves[0]
 	}
@@ -1005,11 +1210,20 @@ func (uci *UCIEngine) prepareSearchSession(session *uciSearchSession, output io.
 		fmt.Fprintln(output, "info string updating game state")
 	}
 	session.timeManager.UpdateGameState(session.movesPlayed, session.lastScore, session.lastScore, session.rootSource)
+	if tmMovesLeftMode == incrementAwareMovesLeft && session.timeManager.timeControl == Tournament && session.params.MovesToGo <= 0 {
+		session.timeManager.computeTournamentLimits()
+	}
 	uci.debugLogger.Println("About to start search goroutine")
 	if session.debugMode {
 		fmt.Fprintln(output, "info string starting search goroutine")
 	}
-	if session.isCancelled() || session.timeManager.SetupDeadlineExceeded() {
+	// A spent clock does not excuse an unsearched move: with a choice to make,
+	// the search still runs, to depth 1.
+	if session.isCancelled() {
+		return false
+	}
+	session.expired = session.timeManager.SetupDeadlineExceeded()
+	if session.expired && len(session.legalMoves) < 2 {
 		return false
 	}
 
@@ -1021,7 +1235,20 @@ func (uci *UCIEngine) prepareSearchSession(session *uciSearchSession, output io.
 	if session.root == nil {
 		panic("position copy returned nil")
 	}
-	return !session.isCancelled() && !session.timeManager.SetupDeadlineExceeded()
+	if session.isCancelled() {
+		return false
+	}
+	session.expired = session.expired || session.timeManager.SetupDeadlineExceeded()
+	return !session.expired || len(session.legalMoves) >= 2
+}
+
+// rescueDepthOne returns the manager for the search that replaces one the clock
+// left no room for. It only ends at depth 1 or on stop.
+func (uci *UCIEngine) rescueDepthOne(session *uciSearchSession) *TimeManager {
+	tm := newTimeManager(session.timeManager.now)
+	tm.SetTimeControlAt(SearchParams{Depth: 1}, true, session.receivedAt)
+	uci.searcher.SetMaxNodes(0)
+	return tm
 }
 
 // searchSession performs the actual search on session-private state.
@@ -1047,6 +1274,7 @@ func (uci *UCIEngine) searchSession(session *uciSearchSession, output io.Writer,
 	// Initialize search variables
 	var bestMove Move
 	var bestScore int
+	var diag *s2Diag
 	lastIterationScore := session.lastScore
 
 	if session.debugMode {
@@ -1062,7 +1290,9 @@ func (uci *UCIEngine) searchSession(session *uciSearchSession, output io.Writer,
 
 	// The NGN-authored embedded book is opt-in for this search session.
 	bookMove, bookFound := EmptyMove, false
-	if session.ownBook {
+	tb := session.rootSearch.syzygy
+	if session.ownBook && session.rootSearch.multiPV <= 1 && !(session.searchV2 && params.SearchMoves != nil) &&
+		!(tb.active() && tb.eligible(session.root, tb.probeDepth)) {
 		bookMove, bookFound = ProbeEmbeddedBook(session.root)
 	}
 
@@ -1113,68 +1343,76 @@ func (uci *UCIEngine) searchSession(session *uciSearchSession, output io.Writer,
 			// Send search info
 			elapsed := session.timeManager.GetElapsedTime()
 
-			// UCI: report mate scores as "score mate N" when applicable
-			var scoreStr string
-			if score == INFINITY || score == -INFINITY {
-				scoreStr = "cp 0"
-			} else if score >= MATE_IN_MAX {
-				mate := (MATE_VALUE - score + 1) / 2
-				scoreStr = fmt.Sprintf("mate %d", mate)
-			} else if score <= -MATE_IN_MAX {
-				// Mirror the winning branch:
-				// plies-to-mate is MATE_VALUE+score, reported as a negative "mate -N".
-				// The old `-score - MATE_VALUE` underflowed for real losing mates and
-				// clamped to the garbage "mate -501" seen 25k+ times in the logs.
-				scoreStr = fmt.Sprintf("mate %d", -((MATE_VALUE + score + 1) / 2))
-			} else {
-				scoreStr = fmt.Sprintf("cp %d", score)
-			}
-
 			// Calculate NPS
 			var nps int
 			if elapsed.Seconds() > 0 {
 				nps = int(float64(nodes) / elapsed.Seconds())
 			}
 
-			// Search copied reporting state before entering this non-reentrant callback.
-			pvLength := searchInfo.PVLength
-			if pvLength > 32 {
-				pvLength = 32
+			// seldepth tracks the max ply reached including quiescence; floor at depth.
+			seldepth := max(searchInfo.SelDepth, depth)
+			sendLine := func(rank int, score int, move Move, pv []Move) {
+				multipv := ""
+				if session.searchV2 {
+					multipv = fmt.Sprintf("multipv %d ", rank)
+				}
+				pvStr := move.ToString()
+				if len(pv) > 0 {
+					pvStr = pv[0].ToString()
+					for _, tail := range pv[1:] {
+						pvStr += " " + tail.ToString()
+					}
+				}
+				scoreStr := uciScore(score)
+				tbHits := ""
+				if tb.active() {
+					tbHits = fmt.Sprintf(" tbhits %d", searchInfo.TBHits)
+				}
+				infoMsg := fmt.Sprintf("info depth %d seldepth %d %sscore %s nodes %d time %d nps %d hashfull %d%s pv %s",
+					depth, seldepth, multipv, scoreStr, nodes, elapsed.Milliseconds(), nps, searchInfo.Hashfull, tbHits, pvStr)
+				uci.sendUCIMessage(output, infoMsg)
+				uci.debugLogger.Printf("Sent info line for depth %d: score=%s bestMove=%s", depth, scoreStr, move.ToString())
 			}
-			var pvStr string
-			if pvLength == 0 {
-				pvStr = move.ToString()
+
+			// Search copied reporting state before entering this non-reentrant callback.
+			if len(searchInfo.rootLines) == 0 {
+				sendLine(1, score, move, searchInfo.PV[:min(searchInfo.PVLength, 32)])
 			} else {
-				pvStr = searchInfo.PV[0].ToString()
-				for i := 1; i < pvLength; i++ {
-					pvStr += " " + searchInfo.PV[i].ToString()
+				for i, line := range searchInfo.rootLines {
+					sendLine(i+1, line.score, line.move, line.pv)
 				}
 			}
-
-			// seldepth tracks the max ply reached including quiescence; floor at depth.
-			seldepth := searchInfo.SelDepth
-			if seldepth < depth {
-				seldepth = depth
-			}
-			hashfull := searchInfo.Hashfull
-
-			infoMsg := fmt.Sprintf("info depth %d seldepth %d score %s nodes %d time %d nps %d hashfull %d pv %s",
-				depth, seldepth, scoreStr, nodes, elapsed.Milliseconds(), nps, hashfull, pvStr)
-			uci.sendUCIMessage(output, infoMsg)
-			uci.debugLogger.Printf("Sent info line for depth %d: score=%s bestMove=%s", depth, scoreStr, move.ToString())
 		}
 
 		// Run the search - this handles progressive TT building and aspiration windows internally
-		info := uci.searcher.searchIterativeDeepeningPreparedWithWidth(session.root, maxDepth, session.timeManager, depthCallback, func(effective int) {
-			uci.emitThreadReceipt(session, output, effective)
-		})
+		search := func(depth int, tm *TimeManager) *SearchInfo {
+			return uci.searcher.searchIterativeDeepeningPreparedWithRoot(session.root, depth, tm, depthCallback, func(effective int) {
+				uci.emitThreadReceipt(session, output, effective)
+			}, session.rootSearch)
+		}
+		var info *SearchInfo
+		if session.expired {
+			info = search(1, uci.rescueDepthOne(session))
+		} else {
+			info = search(maxDepth, session.timeManager)
+			clock := session.timeManager.timeControl
+			if info.BestMove == EmptyMove && (clock == Tournament || clock == TimePerMove) &&
+				len(session.legalMoves) >= 2 && !session.isCancelled() {
+				info = search(1, uci.rescueDepthOne(session))
+			}
+		}
 
+		diag = &info.s2diag
 		uci.debugLogger.Printf("SearchIterativeDeepeningWithCallback completed: depth=%d, bestMove=%v, bestScore=%d, nodes=%d",
 			info.Depth, info.BestMove, info.BestScore, info.Nodes)
-
 		// A node limit can interrupt a depth before its progress callback.
 		if params.Nodes > 0 {
-			uci.sendUCIMessage(output, fmt.Sprintf("info nodes %d", info.Nodes))
+			session.rootSearch.reportV2EvalCheck(output)
+			if tb.active() {
+				uci.sendUCIMessage(output, fmt.Sprintf("info nodes %d tbhits %d", info.Nodes, info.TBHits))
+			} else {
+				uci.sendUCIMessage(output, fmt.Sprintf("info nodes %d", info.Nodes))
+			}
 		}
 
 		// RT1: end-of-search counter dump (behind `debug on`). Surfaces the search
@@ -1246,8 +1484,21 @@ func (uci *UCIEngine) searchSession(session *uciSearchSession, output io.Writer,
 		uci.debugLogger.Printf("=== SEARCH COMPLETE ===")
 	}
 
-	uci.publishSearchResult(session, rawOutput, bestMove, bestScore)
+	uci.publishSearchResult(session, rawOutput, bestMove, bestScore, diag)
 	uci.debugLogger.Printf("=== EXITING search() FUNCTION ===")
+}
+
+func uciScore(score int) string {
+	switch {
+	case score == INFINITY || score == -INFINITY:
+		return "cp 0"
+	case score >= MATE_IN_MAX:
+		return fmt.Sprintf("mate %d", (MATE_VALUE-score+1)/2)
+	case score <= -MATE_IN_MAX:
+		return fmt.Sprintf("mate %d", -((MATE_VALUE + score + 1) / 2))
+	default:
+		return fmt.Sprintf("cp %d", score)
+	}
 }
 
 func (uci *UCIEngine) publishSearchFailure(session *uciSearchSession, output io.Writer, recovered any) {
@@ -1263,7 +1514,7 @@ func (uci *UCIEngine) publishSearchFailure(session *uciSearchSession, output io.
 	})
 }
 
-func (uci *UCIEngine) publishSearchResult(session *uciSearchSession, output io.Writer, bestMove Move, bestScore int) {
+func (uci *UCIEngine) publishSearchResult(session *uciSearchSession, output io.Writer, bestMove Move, bestScore int, diag *s2Diag) {
 	session.waitForBestMove()
 	session.resultOnce.Do(func() {
 		session.outputMu.Lock()
@@ -1271,6 +1522,7 @@ func (uci *UCIEngine) publishSearchResult(session *uciSearchSession, output io.W
 		if session.suppress.Load() {
 			return
 		}
+		diag.report(output)
 		uci.commitAndSendBestMoveLocked(session, output, bestMove, bestScore)
 	})
 }
@@ -1301,6 +1553,7 @@ func (uci *UCIEngine) commitAndSendBestMoveLocked(session *uciSearchSession, out
 	}
 	uci.lifecycleMu.Unlock()
 
+	session.rootSearch.reportV2EvalCheck(output)
 	if bestMove == EmptyMove {
 		uci.sendUCIMessage(output, "bestmove (none)")
 		return
@@ -1314,10 +1567,10 @@ func (uci *UCIEngine) handleStop(_ io.Writer) {
 	uci.joinSearch(false)
 }
 
-// joinSearch cancels and joins without holding lifecycleMu. Replacement, EOF,
-// and quit suppress future output before cancellation. A write already in
-// progress may finish; join guarantees no output after the replacement mutates
-// state or returns.
+// joinSearch cancels and joins without holding lifecycleMu. A command that
+// replaces a search lets it publish its bestmove first; EOF and quit suppress
+// future output before cancellation. A write already in progress may finish;
+// join guarantees no output after the caller mutates state or returns.
 func (uci *UCIEngine) joinSearch(suppress bool) {
 	uci.lifecycleMu.Lock()
 	session := uci.activeSearch
@@ -1377,5 +1630,9 @@ func (uci *UCIEngine) handlePonderHit(_ io.Writer) {
 // handleQuit handles the quit command
 func (uci *UCIEngine) handleQuit(output io.Writer) {
 	uci.joinSearch(true)
+	uci.lifecycleMu.Lock()
+	uci.syzygy.tables.Close()
+	uci.syzygy.tables = nil
+	uci.lifecycleMu.Unlock()
 	// The main loop should exit after this
 }

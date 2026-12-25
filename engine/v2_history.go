@@ -12,25 +12,68 @@ const (
 	v2HistLimit    = 16384
 	v2PawnBuckets  = 512
 	v2ContPieces   = 13
+	v2LowPlyCount  = 4
 	v2NoThreatBits = 0
 )
 
 type v2ContTable = [v2ContPieces][64]int16
 
+type v2ContByMove = [v2ContPieces][64]v2ContTable
+
+type v2LowPlyTable = [64][64]int16
+
 type v2History struct {
-	main    [2][64][64][4]int16                    // side, from, to, threat bits (from attacked, to attacked)
-	capture [v2ContPieces][64][7]int16             // moving piece, to, captured type
-	cont    [v2ContPieces][64]v2ContTable          // previous (piece, to) -> (piece, to)
-	pawn    [v2PawnBuckets][v2ContPieces][64]int16 // pawn-structure bucket, piece, to
-	counter [v2ContPieces][64]Move                 // previous (piece, to) -> refutation
+	main      [2][64][64][4]int16                    // side, from, to, threat bits (from attacked, to attacked)
+	lowPly    [v2LowPlyCount]v2LowPlyTable           // ply, from, to
+	capture   [v2ContPieces][64][7]int16             // moving piece, to, captured type
+	cont      v2ContByMove                           // previous (piece, to) -> (piece, to)
+	contSplit [3]*v2ContByMove                       // captures, checked quiets, checked captures
+	pawn      [v2PawnBuckets][v2ContPieces][64]int16 // pawn-structure bucket, piece, to
+	counter   [v2ContPieces][64]Move                 // previous (piece, to) -> refutation
+}
+
+func (h *v2History) continuation(move Move, inCheck bool) *v2ContTable {
+	pc, to := move.MovingPiece(), move.Destination()
+	if v2ContSplit == 0 {
+		return &h.cont[pc][to]
+	}
+
+	context := b2i(move.IsCapture())
+	if v2ContSplit >= 2 && inCheck {
+		context += 2
+	}
+	if context == 0 {
+		return &h.cont[pc][to]
+	}
+	table := &h.contSplit[context-1]
+	if *table == nil {
+		*table = new(v2ContByMove)
+	}
+	return &(*table)[pc][to]
 }
 
 func (h *v2History) clear() {
 	clear(h.main[:])
+	clear(h.lowPly[:])
 	clear(h.capture[:])
 	clear(h.cont[:])
+	for _, table := range h.contSplit {
+		if table != nil {
+			clear(table[:])
+		}
+	}
 	clear(h.pawn[:])
 	clear(h.counter[:])
+}
+
+func (h *v2History) ageLowPly() {
+	for ply := range h.lowPly {
+		for from := range h.lowPly[ply] {
+			for to := range h.lowPly[ply][from] {
+				h.lowPly[ply][from][to] /= 2
+			}
+		}
+	}
 }
 
 func v2Gravity(e *int16, bonus int) {
@@ -49,11 +92,20 @@ func v2Gravity(e *int16, bonus int) {
 }
 
 func v2HistBonus(depth int) int {
-	return min(v2HistBonusMul*depth-v2HistBonusSub, v2HistBonusMax)
+	return v2HistoryStep(depth, v2HistBonusQuad, v2HistBonusMul, v2HistBonusSub, v2HistBonusMax)
 }
 
 func v2HistMalus(depth int) int {
-	return min(v2HistMalusMul*depth-v2HistMalusSub, v2HistMalusMax)
+	return v2HistoryStep(depth, v2HistMalusQuad, v2HistMalusMul, v2HistMalusSub, v2HistMalusMax)
+}
+
+func v2HistoryStep(depth, quad, mul, sub, limit int) int {
+	// For |depth| > 2000, a nonzero quad and the registry bounds imply
+	// depth² - 1000*|depth| - 400 > 4000, so the upper cap already applies.
+	if quad != 0 && (depth < -2000 || depth > 2000) {
+		return limit
+	}
+	return min(quad*depth*depth+mul*depth-sub, limit)
 }
 
 func v2PawnBucket(pawnKey uint64) int {

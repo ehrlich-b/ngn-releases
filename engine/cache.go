@@ -24,6 +24,7 @@ const (
 	DEFAULT_CACHE_SIZE        = 128
 	ttWays                    = 4
 	ttRecordBytes             = 16
+	ttClusterBytes            = ttWays * ttRecordBytes
 	ttStripeCount             = 256
 	ttMoveMask         uint64 = 1<<27 - 1
 	ttOccupied         uint64 = 1 << 61
@@ -35,17 +36,20 @@ const (
 // move[32:59], bound[59:61], occupied[61]. The last two bits are unused.
 // This layout and retention rule were designed for NGN, without source code
 // from another engine. Clusters and depth/recency preference are public ideas.
-type ttRecord struct{ hash, payload uint64 }
+type ttCluster struct {
+	keys     [ttWays]uint64
+	payloads [ttWays]uint64
+}
 
 type Cache struct {
-	items   []ttRecord
-	size    int
-	length  uint64
-	mask    uint
-	age     uint16
-	mode    TTMode
-	ageMu   sync.Mutex
-	stripes [ttStripeCount]sync.Mutex
+	clusters []ttCluster
+	size     int
+	length   uint64
+	mask     uint
+	age      uint16
+	mode     TTMode
+	ageMu    sync.Mutex
+	stripes  [ttStripeCount]sync.Mutex
 }
 
 func Pack(move Move, score int16, depth int8, bound NodeType, age uint16, pv bool) uint64 {
@@ -78,14 +82,14 @@ func newCacheWithMode(megabytes int, mode TTMode) *Cache {
 	if megabytes <= 0 {
 		return nil
 	}
-	records := RoundPowerOfTwo(megabytes * 1024 * 1024 / ttRecordBytes)
-	return &Cache{items: allocateTTRecords(records), size: megabytes, length: uint64(records), mask: uint(records/ttWays - 1), mode: mode}
+	clusters := RoundPowerOfTwo(megabytes * 1024 * 1024 / ttClusterBytes)
+	return &Cache{clusters: allocateTTClusters(clusters), size: megabytes, length: uint64(clusters * ttWays), mask: uint(clusters - 1), mode: mode}
 }
 func (c *Cache) Size() int              { return c.size }
-func (c *Cache) index(hash uint64) uint { return (uint(hash) & c.mask) * ttWays }
+func (c *Cache) index(hash uint64) uint { return uint(hash) & c.mask }
 
 // Clear is called only with the receiver's search session quiescent.
-func (c *Cache) Clear() { clear(c.items); c.age = 0 }
+func (c *Cache) Clear() { clear(c.clusters); c.age = 0 }
 func (c *Cache) AdvanceAge() {
 	if c.mode == TTSynchronized {
 		c.ageMu.Lock()
@@ -121,37 +125,44 @@ func ttRetention(data uint64, current uint16) int {
 }
 
 func (c *Cache) Set(hash uint64, move Move, score int16, depth int8, bound NodeType, pv bool) {
+	c.set(hash, move, score, depth, bound, pv, false)
+}
+
+func (c *Cache) setV2(hash uint64, move Move, score int16, depth int8, bound NodeType, pv bool) {
+	c.set(hash, move, score, depth, bound, pv, v2TTReplaceMiss != 0)
+}
+
+func (c *Cache) set(hash uint64, move Move, score int16, depth int8, bound NodeType, pv, replaceMiss bool) {
 	current := c.generation()
-	first := c.index(hash)
+	bucket := c.index(hash)
 	if c.mode == TTSynchronized {
-		lock := &c.stripes[(first/ttWays)%ttStripeCount]
+		lock := &c.stripes[bucket%ttStripeCount]
 		lock.Lock()
 		defer lock.Unlock()
 	}
 	incoming := Pack(move, score, depth, bound, current, pv)
-	victim := first
+	cluster := &c.clusters[bucket]
+	victim := 0
 	weakest := int(^uint(0) >> 1)
-	for i := first; i < first+ttWays; i++ {
-		old := c.items[i]
-		if old.payload&ttOccupied == 0 {
+	for i, old := range &cluster.payloads {
+		if old&ttOccupied == 0 {
 			victim = i
 			weakest = -1 << 30
 			continue
 		}
-		quality := ttRetention(old.payload, current)
-		if old.hash == hash {
+		quality := ttRetention(old, current)
+		if cluster.keys[i] == hash {
 			// A matching position gets a two-ply refresh window: its latest
 			// completed search can change the useful bound and move without
-			// needing to exceed the retained search depth. Collision victims
-			// still use the strict retention comparison below.
+			// needing to exceed the retained search depth.
 			if ttRetention(incoming, current)+8 >= quality {
 				if move == EmptyMove {
-					incoming |= old.payload & (ttMoveMask << 32)
+					incoming |= old & (ttMoveMask << 32)
 				}
-				c.items[i] = ttRecord{hash, incoming}
+				cluster.payloads[i] = incoming
 			} else {
 				// A rejected shallow update still proves the entry is current.
-				c.items[i].payload = (old.payload &^ (uint64(255) << 23)) | uint64(current)<<23
+				cluster.payloads[i] = (old &^ (uint64(255) << 23)) | uint64(current)<<23
 			}
 			return
 		}
@@ -160,22 +171,22 @@ func (c *Cache) Set(hash uint64, move Move, score int16, depth int8, bound NodeT
 			weakest = quality
 		}
 	}
-	if ttRetention(incoming, current) >= weakest {
-		c.items[victim] = ttRecord{hash, incoming}
+	if replaceMiss || ttRetention(incoming, current) >= weakest {
+		cluster.keys[victim], cluster.payloads[victim] = hash, incoming
 	}
 }
 
 // Probe keys in way order and load the payload only for a matching key.
 // The occupancy bit distinguishes a stored zero key from an empty slot.
-func probeTTCluster(cluster *[ttWays]ttRecord, hash uint64) uint64 {
-	if cluster[0].hash == hash {
-		if payload := cluster[0].payload; payload&ttOccupied != 0 {
+func probeTTCluster(cluster *ttCluster, hash uint64) uint64 {
+	if cluster.keys[0] == hash {
+		if payload := cluster.payloads[0]; payload&ttOccupied != 0 {
 			return payload
 		}
 	}
 	for i := 1; i < ttWays; i++ {
-		if cluster[i].hash == hash {
-			if payload := cluster[i].payload; payload&ttOccupied != 0 {
+		if cluster.keys[i] == hash {
+			if payload := cluster.payloads[i]; payload&ttOccupied != 0 {
 				return payload
 			}
 		}
@@ -192,33 +203,33 @@ func ttProbeResult(data uint64) (Move, int16, int8, NodeType, bool, bool) {
 }
 
 func (c *Cache) Get(hash uint64) (Move, int16, int8, NodeType, bool, bool) {
-	first := c.index(hash)
+	bucket := c.index(hash)
 	if c.mode == TTSynchronized {
-		return c.getSynchronized(hash, first)
+		return c.getSynchronized(hash, bucket)
 	}
-	cluster := (*[ttWays]ttRecord)(c.items[first : first+ttWays])
+	cluster := &c.clusters[bucket]
 	// Keep the ordered probe and unpack in the direct path. An unoccupied
 	// key match, including an empty zero-key way, falls through to later ways.
 	var payload uint64
 	switch {
-	case cluster[0].hash == hash && cluster[0].payload&ttOccupied != 0:
-		payload = cluster[0].payload
-	case cluster[1].hash == hash && cluster[1].payload&ttOccupied != 0:
-		payload = cluster[1].payload
-	case cluster[2].hash == hash && cluster[2].payload&ttOccupied != 0:
-		payload = cluster[2].payload
-	case cluster[3].hash == hash && cluster[3].payload&ttOccupied != 0:
-		payload = cluster[3].payload
+	case cluster.keys[0] == hash && cluster.payloads[0]&ttOccupied != 0:
+		payload = cluster.payloads[0]
+	case cluster.keys[1] == hash && cluster.payloads[1]&ttOccupied != 0:
+		payload = cluster.payloads[1]
+	case cluster.keys[2] == hash && cluster.payloads[2]&ttOccupied != 0:
+		payload = cluster.payloads[2]
+	case cluster.keys[3] == hash && cluster.payloads[3]&ttOccupied != 0:
+		payload = cluster.payloads[3]
 	}
 	return ttProbeResult(payload)
 }
 
 // Keep the lock's deferred cleanup off the direct, single-worker probe path.
-func (c *Cache) getSynchronized(hash uint64, first uint) (Move, int16, int8, NodeType, bool, bool) {
-	lock := &c.stripes[(first/ttWays)%ttStripeCount]
+func (c *Cache) getSynchronized(hash uint64, bucket uint) (Move, int16, int8, NodeType, bool, bool) {
+	lock := &c.stripes[bucket%ttStripeCount]
 	lock.Lock()
 	defer lock.Unlock()
-	cluster := (*[ttWays]ttRecord)(c.items[first : first+ttWays])
+	cluster := &c.clusters[bucket]
 	return ttProbeResult(probeTTCluster(cluster, hash))
 }
 
@@ -226,17 +237,15 @@ func (c *Cache) getSynchronized(hash uint64, first uint) (Move, int16, int8, Nod
 // reporting the per-mille fraction carrying this search's generation.
 func (c *Cache) Consumed() int {
 	current := c.generation()
-	clusters := len(c.items) / ttWays
+	clusters := len(c.clusters)
 	samples := min(256, clusters)
 	stride := clusters / samples
 	occupied := 0
 	for bucket := 0; bucket < clusters; bucket += stride {
-		first := bucket * ttWays
 		if c.mode == TTSynchronized {
 			c.stripes[bucket%ttStripeCount].Lock()
 		}
-		for i := first; i < first+ttWays; i++ {
-			data := c.items[i].payload
+		for _, data := range &c.clusters[bucket].payloads {
 			if data&ttOccupied != 0 && uint16(data>>23&255) == current {
 				occupied++
 			}

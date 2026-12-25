@@ -1,5 +1,47 @@
 NGN source attribution and modification notices
 
+NGN 0.6.0 contents
+The 0.6.0 executable contains NGN code, the embedded NGN-trained network
+(SHA-256 a3b04ca8cf9e2724a8f0fbaa202093c0154eb5fa9f10ee4a41faec4743ac3f68),
+its tuned-settings profile, and the Go runtime/standard library (BSD-style,
+LICENSES/Go-LICENSE.txt).
+
+Training data for the 0.6.0 network
+The network was trained from scratch with NGN's trainer. Contains information
+from official-stockfish/master-binpacks (revision
+1e095a758c630bc58d0b6dac4da44fcd38ac89c2) and from Leela Chess Zero training
+data, made available under the Open Database License (ODbL) 1.0
+(LICENSES/ODbL-1.0.txt). Six of the input files are from linrock/test80-2024
+(revision d444ef180d51afc807bfc9436ad3c86a7a04e693). That page states no
+license; NGN treats the files as ODbL because their source is. Sources and
+method: docs/TRAINING-DATA.md and docs/TRAINING-METHOD.md. The conflict filter
+used in the data conversion identifies positions by the network input layout of
+Rodent V1.2 (Naman Thanki and Pawel Koziol).
+
+Syzygy tablebase probing (internal/syzygy) is MIT-licensed code:
+Copyright (c) 2013-2018 Ronald de Man
+Copyright (c) 2015 basil00
+Modifications Copyright (c) 2016-2024 by Jon Dart
+The permission notice is in LICENSES/Syzygy-MIT.txt and must accompany both
+source and binary distributions. No tablebase files are distributed with NGN.
+
+The network's input features come from the Stockfish developers' designs
+(Stockfish is GPL-3.0-or-later, LICENSES/Stockfish-GPL.txt). The pawn pairs
+are Stockfish's PP_3Wide feature set. The 50,416 threat inputs are Stockfish's
+FullThreats set of 59,808, without the rows that cannot occur and the second
+row of each pair that always occurs together. The code that computes them, in
+engine/ and trainer/, is NGN's own, and the weights were trained by NGN. The
+16-bucket mirrored king map follows a layout common to current engines.
+
+The source also ships trainer/kb_maps/recipe-v2.json, the king-bucket table that
+0.5.0's network used and 0.6.0's does not. It is the kingBucketTable constant
+from Rodent V by Naman Thanki and Pawel Koziol (GPL-3.0,
+LICENSES/Rodent-V-GPL.txt), credited in the 0.5.0 section below.
+
+The search uses published techniques; see the search-technique
+acknowledgements below. The sections that follow describe earlier releases,
+not 0.6.0.
+
 NGN 0.5.0 contents (2026-12-02)
 The executable contains NGN engine/inference code, the NGN-trained embedded
 NGNN3 H1280 network and Go's runtime/standard library (LICENSES/Go-LICENSE.txt).

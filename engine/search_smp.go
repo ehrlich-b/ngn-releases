@@ -72,19 +72,20 @@ func collectSearchWorkerResults(results <-chan searchWorkerResult, launched, wor
 	return infos, nil
 }
 
-func (e *SearchEngine) searchIterativeDeepeningLocked(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int), generation uint64, tt *Cache) *SearchInfo {
+func (e *SearchEngine) searchIterativeDeepeningLocked(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int), generation uint64, tt *Cache, rootSearch rootSearchOptions) *SearchInfo {
 	pool := e.workerSnapshot()
 	if pool == nil || len(pool.workers) == 1 || pool.workers[0].control.MaxNodes() != 0 {
 		evaluator := e.mustPreparePrimaryEvaluator(pos, generation)
 		if onWidth != nil {
 			onWidth(1)
 		}
-		return searchIterativeDeepeningUnsafe(pos, maxDepth, timeManager, callback, &e.worker.control, &e.worker.history, evaluator, tt)
+		return searchIterativeDeepeningWorkerUnsafe(pos, maxDepth, timeManager, callback, &e.worker.control, &e.worker.history, evaluator, tt,
+			iterativeSearchOptions{advanceTTAge: true, effectiveThreads: 1, rootSearch: rootSearch})
 	}
-	return e.searchLazySMPLocked(pos, maxDepth, timeManager, callback, onWidth, generation, tt, pool)
+	return e.searchLazySMPLocked(pos, maxDepth, timeManager, callback, onWidth, generation, tt, pool, rootSearch)
 }
 
-func (e *SearchEngine) searchLazySMPLocked(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int), generation uint64, tt *Cache, pool *searchWorkerPool) *SearchInfo {
+func (e *SearchEngine) searchLazySMPLocked(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int), generation uint64, tt *Cache, pool *searchWorkerPool, rootSearch rootSearchOptions) *SearchInfo {
 	workerCount := len(pool.workers)
 	model := e.selectedEvaluatorModel(generation)
 	roots := make([]*Position, workerCount)
@@ -126,7 +127,7 @@ func (e *SearchEngine) searchLazySMPLocked(pos *Position, maxDepth int, timeMana
 		}
 		cancelled = e.setupCancelled(pool, timeManager)
 	}
-	masterOptions := iterativeSearchOptions{effectiveThreads: workerCount, nodePublisher: &publishers[0]}
+	masterOptions := iterativeSearchOptions{effectiveThreads: workerCount, nodePublisher: &publishers[0], rootSearch: rootSearch}
 	if cancelled || e.setupCancelled(pool, timeManager) {
 		masterOptions.effectiveThreads = 1
 		if onWidth != nil {
@@ -179,7 +180,7 @@ func (e *SearchEngine) searchLazySMPLocked(pos *Position, maxDepth int, timeMana
 			}
 			result.info = searchIterativeDeepeningWorkerUnsafe(root, maxDepth, nil, nil,
 				&worker.control, &worker.history, worker.evaluator, tt,
-				iterativeSearchOptions{effectiveThreads: workerCount, nodePublisher: publisher})
+				iterativeSearchOptions{effectiveThreads: workerCount, nodePublisher: publisher, rootSearch: rootSearchOptions{v2EvalCheckOptions: rootSearch.v2EvalCheckOptions, moves: rootSearch.moves, syzygy: rootSearch.syzygy}})
 			if hooks := e.smpHooks; hooks != nil && hooks.workerFinished != nil {
 				hooks.workerFinished(index, result.info)
 			}
@@ -196,9 +197,10 @@ func (e *SearchEngine) searchLazySMPLocked(pos *Position, maxDepth int, timeMana
 		masterCallback = func(info *SearchInfo) {
 			snapshot := *info
 			for i := 1; i <= launched; i++ {
-				nodes, qnodes := publishers[i].load()
+				nodes, qnodes, tbhits := publishers[i].load()
 				snapshot.Nodes += nodes
 				snapshot.QNodes += qnodes
+				snapshot.TBHits += tbhits
 			}
 			snapshot.EffectiveThreads = activeCount
 			callback(&snapshot)

@@ -22,11 +22,19 @@ type evaluatorModelIdentity struct {
 	adapterRevision uint32
 	hceGeneration   uint64
 	network         *NGNN1Network
+	pp3wideThreats  *pp3wideThreatWeights
 	sf17            *sf17Network
 	sf17Scale       float64
 	sf17Post        bool
 }
-type evaluatorModel struct{ identity evaluatorModelIdentity }
+type evaluatorModel struct {
+	identity evaluatorModelIdentity
+}
+
+func (m evaluatorModelIdentity) usesNNUEClockDamping() bool {
+	return (NNUERule50 != 0 && m.backend != evaluatorBackendHCE) ||
+		(ngp2Rule50 > 0 && m.network != nil && m.network.ngp2 != nil)
+}
 
 func hceEvaluatorModel(hceGeneration uint64) evaluatorModel {
 	return evaluatorModel{identity: evaluatorModelIdentity{
@@ -59,6 +67,16 @@ func (m evaluatorModel) newWorker(hce *hceEvaluator) (*workerEvaluator, error) {
 			return nil, fmt.Errorf("%w: missing NGNN1 network", errWorkerEvaluator)
 		}
 		e.nnue = &ngnn1State{network: m.identity.network}
+		file := m.identity.network.fileThreats()
+		if file != nil && file != m.identity.pp3wideThreats {
+			return nil, errWorkerEvaluator
+		}
+		if weights := m.identity.pp3wideThreats; weights != nil {
+			if !m.identity.network.hasPP3Wide() || (file == nil && !supportedThreatWidth(weights.width)) || weights.width != m.identity.network.hidden || len(weights.weights) != weights.width*pp3wideThreatFeatures {
+				return nil, errWorkerEvaluator
+			}
+			e.nnue.threats = newPP3WideThreatState(m.identity.network, weights)
+		}
 	case evaluatorBackendSF17:
 		if !sf17Available || m.identity.sf17 == nil {
 			return nil, fmt.Errorf("%w: missing Stockfish 17 network", errWorkerEvaluator)
@@ -93,6 +111,7 @@ func (e *workerEvaluator) Reset(pos *Position) error {
 type workerEvalMove struct {
 	delta        ngnn1Delta
 	threatBefore *Bitboard
+	move         Move
 }
 type workerEvalNull struct{}
 
@@ -109,7 +128,10 @@ func (e *workerEvaluator) PrepareMove(pos *Position, move Move) (workerEvalMove,
 			return workerEvalMove{delta: e.nnue.network.ngnn3MoveDelta(pos, move), threatBefore: &before}, nil
 		}
 		if e.nnue.network.kingInputs() {
-			return workerEvalMove{delta: e.nnue.network.ngnn3MoveDelta(pos, move)}, nil
+			if e.nnue.compactInput() {
+				return workerEvalMove{move: move}, nil
+			}
+			return workerEvalMove{delta: e.nnue.network.ngnn3MoveDelta(pos, move), move: move}, nil
 		}
 		return workerEvalMove{delta: ngnn1MoveDelta(move)}, nil
 	}
@@ -127,8 +149,13 @@ func (e *workerEvaluator) PushMove(pos *Position, transition workerEvalMove) err
 	}
 	e.depth++
 	if e.nnue != nil {
+		if s := e.nnue.threats; s != nil {
+			s.record(e.nnue.network, e.depth, transition.move, pos)
+		}
 		if e.nnue.network.version == 5 {
 			e.nnue.pushNGNN5(e.depth, transition.delta, pos, transition.threatBefore)
+		} else if e.nnue.compactInput() && transition.move != EmptyMove {
+			e.nnue.recordCompact(e.depth, transition.move, pos)
 		} else {
 			e.nnue.pushPosition(e.depth, transition.delta, pos)
 		}
@@ -151,6 +178,9 @@ func (e *workerEvaluator) PushNull(pos *Position, transition workerEvalNull) err
 	e.depth++
 	if e.nnue != nil {
 		e.nnue.push(e.depth, ngnn1Delta{})
+		if s := e.nnue.threats; s != nil {
+			s.record(e.nnue.network, e.depth, EmptyMove, pos)
+		}
 	} else if e.sf17 != nil {
 		e.sf17.push(e.depth, ngnn1Delta{}, pos)
 	}
@@ -173,6 +203,14 @@ func (e *workerEvaluator) SearchSTM(pos *Position) int {
 	}
 	if e.nnue != nil {
 		n := e.nnue.network
+		if n.ngp2 != nil {
+			score := e.nnue.evaluateNGP2Position(e.depth, pos, ngp2PsqtPct != 100 || ngp2PosPct != 100)
+			if ngp2MatBase > 0 {
+				base := int64(ngp2MatBase)
+				score = ngp2StaticScore(int64(score) * (base + nonKingMaterial(pos)) / (base + int64(ngp2MatRef)))
+			}
+			return scaleNNUESearchScore(score, pos)
+		}
 		return scaleNNUESearchScore(e.nnue.evaluatePosition(e.depth, pos, n), pos)
 	}
 	if e.sf17 != nil {
@@ -181,10 +219,21 @@ func (e *workerEvaluator) SearchSTM(pos *Position) int {
 	return e.hce.SearchSTM(pos)
 }
 
+func (e *workerEvaluator) ngp2EvalState() *ngp2EvalState {
+	if e.nnue == nil || e.staticOracle != nil {
+		return nil
+	}
+	return &e.nnue.ngp2Eval
+}
+
 // searchStaticEval damps the NNUE score after the backend has evaluated the
 // position, so cached NNUE data remains independent of the halfmove clock.
 func (e *workerEvaluator) searchStaticEval(pos *Position) int {
 	score := e.SearchSTM(pos)
+	if ngp2Rule50 > 0 && e.nnue != nil && e.nnue.network.ngp2 != nil && e.staticOracle == nil {
+		budget := int64(ngp2Rule50)
+		return ngp2StaticScore(int64(score) * max(0, budget-int64(pos.HalfMoveClock)) / budget)
+	}
 	if NNUERule50 != 0 && e.model.identity.backend != evaluatorBackendHCE {
 		return score * (FiftyMoveDampBudget - int(pos.HalfMoveClock)) / FiftyMoveDampBudget
 	}
@@ -222,6 +271,22 @@ func (e *workerEvaluator) mustPrepareMove(pos *Position, move Move) workerEvalMo
 		panic(err)
 	}
 	return transition
+}
+
+// compactMoves reports that a move's evaluator record is the move alone, so the search can skip PrepareMove and the
+// copy of its result.
+func (e *workerEvaluator) compactMoves() bool {
+	return e.nnue != nil && e.nnue.network.version != 5 && e.nnue.network.kingInputs() && e.nnue.compactInput()
+}
+
+// pushCompactMove is PushMove for a move already made on pos when compactMoves holds.
+func (e *workerEvaluator) pushCompactMove(pos *Position, move Move) {
+	e.depth++
+	if s := e.nnue.threats; s != nil {
+		s.record(e.nnue.network, e.depth, move, pos)
+	}
+	e.nnue.recordCompact(e.depth, move, pos)
+	e.observeTransition(pos)
 }
 
 func (e *workerEvaluator) mustPushMadeMove(

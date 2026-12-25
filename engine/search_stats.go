@@ -6,21 +6,23 @@ const searchNodePublishInterval uint64 = 4096
 
 // searchNodePublisher exposes a coherent, allocation-free snapshot of one
 // worker's live node counters. All data fields are atomic; sequence guards the
-// pair so readers never combine different publications.
+// snapshot so readers never combine different publications.
 type searchNodePublisher struct {
 	sequence atomic.Uint64
 	nodes    atomic.Uint64
 	qnodes   atomic.Uint64
+	tbhits   atomic.Uint64
 }
 
-func (p *searchNodePublisher) publish(nodes, qnodes uint64) {
+func (p *searchNodePublisher) publish(nodes, qnodes, tbhits uint64) {
 	p.sequence.Add(1)
 	p.nodes.Store(nodes)
 	p.qnodes.Store(qnodes)
+	p.tbhits.Store(tbhits)
 	p.sequence.Add(1)
 }
 
-func (p *searchNodePublisher) load() (uint64, uint64) {
+func (p *searchNodePublisher) load() (uint64, uint64, uint64) {
 	for {
 		before := p.sequence.Load()
 		if before&1 != 0 {
@@ -28,8 +30,9 @@ func (p *searchNodePublisher) load() (uint64, uint64) {
 		}
 		nodes := p.nodes.Load()
 		qnodes := p.qnodes.Load()
+		tbhits := p.tbhits.Load()
 		if before == p.sequence.Load() {
-			return nodes, qnodes
+			return nodes, qnodes, tbhits
 		}
 	}
 }
@@ -41,14 +44,16 @@ func (info *SearchInfo) publishNodesIfDue(force bool) {
 	if !force && info.Nodes-info.lastPublishedNodes < searchNodePublishInterval {
 		return
 	}
-	info.nodePublisher.publish(info.Nodes, info.QNodes)
+	info.nodePublisher.publish(info.Nodes, info.QNodes, info.TBHits)
 	info.lastPublishedNodes = info.Nodes
 }
 
 // addSearchMonotonicCounters merges only additive statistics. It deliberately
 // excludes result, depth, PV, repetition, root, clock, and owner fields.
 func addSearchMonotonicCounters(dst, src *SearchInfo) {
+	dst.s2diag.merge(&src.s2diag)
 	dst.Nodes += src.Nodes
+	dst.TBHits += src.TBHits
 	dst.LegacyNodes += src.LegacyNodes
 	dst.LegalChildren += src.LegalChildren
 	dst.ChildPositionsEntered += src.ChildPositionsEntered

@@ -15,13 +15,17 @@ func scaleNNUESearchScore(score int, pos *Position) int {
 	if W2MaterialScale == 0 || abs(score) >= MATE_IN_MAX {
 		return score
 	}
-	material := 0
-	for piece := WhitePawn; piece <= BlackQueen; piece++ {
-		if piece.Type() != King {
-			material += PopCount(pos.Board.pieces[piece]) * int(piece.weight())
-		}
-	}
-	scaled := int(int64(score) * int64(W2MaterialBase+material) / int64(W2MaterialDivisor))
+	scaled := int(int64(score) * (int64(W2MaterialBase) + nonKingMaterial(pos)) / int64(W2MaterialDivisor))
 	// Keep static evaluations out of the mate range, even after promotions.
 	return max(-MATE_IN_MAX+1, min(MATE_IN_MAX-1, scaled))
+}
+
+func nonKingMaterial(pos *Position) int64 {
+	var material int64
+	for piece := WhitePawn; piece <= BlackQueen; piece++ {
+		if piece.Type() != King {
+			material += int64(PopCount(pos.Board.pieces[piece])) * int64(piece.weight())
+		}
+	}
+	return material
 }

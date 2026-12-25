@@ -88,6 +88,11 @@ func (position *Position) IsEndGame() bool {
 	return position.Board.IsEndGame(position.Turn())
 }
 
+// HasLegalEnPassant reports whether the side to move can legally capture en passant.
+func (position *Position) HasLegalEnPassant() bool {
+	return hasLegalEnPassant(position)
+}
+
 // IsInCheck reports the cached check flag.
 func (position *Position) IsInCheck() bool {
 	return position.HasTag(InCheck)
@@ -305,11 +310,15 @@ func (position *Position) makeMoveHelper(move Move) (oldEnPassant Square, oldTag
 	oldTag = position.Tag
 	oldClock = position.HalfMoveClock
 
-	moving := move.MovingPiece()
-	captured := move.CapturedPiece()
 	position.applyMoveBoard(move)
+	position.finishMove(move, oldTag, oldEnPassant)
+	return oldEnPassant, oldTag, oldClock, true
+}
 
-	if moving.Type() == Pawn || captured != NoPiece {
+// finishMove updates the non-board state after the board transition.
+func (position *Position) finishMove(move Move, oldTag PositionState, oldEnPassant Square) {
+	moving := move.MovingPiece()
+	if moving.Type() == Pawn || move.CapturedPiece() != NoPiece {
 		position.HalfMoveClock = 0
 	} else {
 		position.HalfMoveClock++
@@ -326,8 +335,26 @@ func (position *Position) makeMoveHelper(move Move) (oldEnPassant Square, oldTag
 	}
 	promotion := GetPiece(move.PromoType(), moving.Color())
 	advanceMoveKey(position, move, captureSquare, position.EnPassant, oldEnPassant, promotion, oldTag)
+}
 
-	return oldEnPassant, oldTag, oldClock, true
+// makeSearchMove accepts a pseudo-legal move whose castling path, if any,
+// has already been checked by the caller.
+func (position *Position) makeSearchMove(move Move) (Square, PositionState, uint8, bool) {
+	tag := position.Tag
+	if position.hash == 0 {
+		position.ensureEnPassantHash()
+	}
+	position.applyMoveBoard(move)
+	mover := move.MovingPiece().Color()
+	if isInCheck(position, mover) {
+		position.undoMoveBoard(move, mover)
+		position.Tag = tag
+		return NoSquare, 0, 0, false
+	}
+
+	ep, oldTag, clock := position.EnPassant, position.Tag, position.HalfMoveClock
+	position.finishMove(move, oldTag, ep)
+	return ep, oldTag, clock, true
 }
 
 // MakeMove is the search-facing complete move update.

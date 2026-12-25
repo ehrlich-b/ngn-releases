@@ -9,6 +9,7 @@ SCReLU and the final cp clamp retain their ordinary clipping derivatives.
 import torch
 
 from trainer.export import QA, QB, SCALE
+from trainer.sparse_features import sum_features
 
 
 class _Round(torch.autograd.Function):
@@ -47,6 +48,16 @@ def fake_quantize(value: torch.Tensor, multiplier: int, dtype: torch.dtype) -> t
     return rounded
 
 
+def fake_t50416(value):
+    from trainer.t50416 import T50416_LIMIT, T50416_Q
+    if value.dtype != torch.float32 or not torch.all(torch.isfinite(value) & (value.abs() <= T50416_LIMIT / T50416_Q)):
+        raise ValueError("Invalid FP32 T50416 coefficient")
+    rounded = fake_quantize(value, T50416_Q, torch.int8)
+    if not torch.all(rounded.abs() <= T50416_LIMIT):
+        raise ValueError("Forbidden T50416 code")
+    return rounded
+
+
 def trunc_div(value: torch.Tensor, divisor: int) -> torch.Tensor:
     """Go-style signed division in forward; derivative 1/divisor in backward."""
     if divisor <= 0:
@@ -63,14 +74,14 @@ def quantized_forward(model, features: torch.Tensor, stm: torch.Tensor,
         raise ValueError("Material bucket indices are required")
     # Match export's float32 factorizer merge before widening and rounding once.
     # Disable mixed precision so autocast cannot change that merge or the sums.
-    with torch.autocast(device_type=features.device.type, enabled=False):
+    with torch.autocast(device_type=stm.device.type, enabled=False):
         w1 = fake_quantize(model.effective_w1(), QA, torch.int16)
         b1 = fake_quantize(model.b1, QA, torch.int16)
         if torch.any(model.o.detach().to(torch.float64).abs() > 1.980001):
             raise ValueError("Output float weights must be clipped to [-1.98,1.98]")
         o = fake_quantize(model.o, QB, torch.int16)
         ob = fake_quantize(model.ob, QA * QB, torch.int32)
-        acc = features.to(torch.float64) @ w1 + b1
+        acc = sum_features(features, w1) + b1
         white, black = acc.clamp(0, QA).square().chunk(2, dim=0)
         us = torch.where((stm == 0)[:, None], white, black)
         them = torch.where((stm == 0)[:, None], black, white)

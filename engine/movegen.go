@@ -576,33 +576,6 @@ func generateSlidingMovesIntoBuffer(pos *Position, from Square, directions []int
 	return count
 }
 
-func generateSlidingCapturesIntoBuffer(pos *Position, from Square, directions []int, buffer []Move) int {
-	count := 0
-	if len(buffer) == 0 {
-		return 0
-	}
-	piece := pos.Board.PieceAt(from)
-	friendly := pos.Board.WhiteOccupancy()
-	enemy := pos.Board.BlackOccupancy()
-	if piece.Color() == Black {
-		friendly, enemy = enemy, friendly
-	}
-	// A4: captures = magic attack set intersected with enemy pieces (the first
-	// blocker per ray is in the attack set, so this is exactly the capturable set).
-	occupied := friendly | enemy
-	caps := sliderAttacks(directions, from, occupied) & enemy
-	for caps != 0 {
-		to := trailingZeros(caps)
-		caps &= caps - 1
-		if count < len(buffer) {
-			toSq := Square(to)
-			buffer[count] = NewMove(from, toSq, piece, pos.Board.PieceAt(toSq), NoType, Capture)
-			count++
-		}
-	}
-	return count
-}
-
 // moveIsPseudoLegal reports whether move can be played in pos: the moving piece is
 // actually on its source square, belongs to the side to move, the destination is
 // reachable by that piece given the current occupancy, and any capture target
@@ -877,52 +850,127 @@ func GenerateMovesIntoBuffer(pos *Position, buffer []Move) int {
 	return moveCount
 }
 
+// generateQuietsIntoBuffer emits the non-capturing, non-promoting moves in
+// GenerateMovesIntoBuffer order, including pseudo-legal castles.
+func generateQuietsIntoBuffer(pos *Position, buffer []Move) int {
+	board := &pos.Board
+	occupied := board.WhiteOccupancy() | board.BlackOccupancy()
+	var offset Piece
+	var step int
+	var singles, doubles uint64
+	if pos.Turn() == White {
+		step = 8
+		singles = (board.pieces[WhitePawn] << 8) &^ (occupied | RankMasks[Rank8])
+		doubles = (singles & RankMasks[Rank3]) << 8 &^ occupied
+	} else {
+		offset = BlackPawn - WhitePawn
+		step = -8
+		singles = (board.pieces[BlackPawn] >> 8) &^ (occupied | RankMasks[Rank1])
+		doubles = (singles & RankMasks[Rank6]) >> 8 &^ occupied
+	}
+	n := 0
+	pawn := WhitePawn + offset
+	for ; singles != 0; singles &= singles - 1 {
+		to := bits.TrailingZeros64(singles)
+		buffer[n] = NewMove(Square(to-step), Square(to), pawn, NoPiece, NoType, 0)
+		n++
+	}
+	for ; doubles != 0; doubles &= doubles - 1 {
+		to := bits.TrailingZeros64(doubles)
+		buffer[n] = NewMove(Square(to-2*step), Square(to), pawn, NoPiece, NoType, 0)
+		n++
+	}
+	knight := WhiteKnight + offset
+	for pieces := board.pieces[knight]; pieces != 0; pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeQuietTargets(buffer[n:], Square(from), knight, KnightAttacks[from]&^occupied)
+	}
+	bishop := WhiteBishop + offset
+	for pieces := board.pieces[bishop]; pieces != 0; pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeQuietTargets(buffer[n:], Square(from), bishop, GetBishopAttacks(from, occupied)&^occupied)
+	}
+	rook := WhiteRook + offset
+	for pieces := board.pieces[rook]; pieces != 0; pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeQuietTargets(buffer[n:], Square(from), rook, GetRookAttacks(from, occupied)&^occupied)
+	}
+	queen := WhiteQueen + offset
+	for pieces := board.pieces[queen]; pieces != 0; pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeQuietTargets(buffer[n:], Square(from), queen, GetQueenAttacks(from, occupied)&^occupied)
+	}
+	king := WhiteKing + offset
+	if kings := board.pieces[king]; kings != 0 {
+		from := Square(bits.TrailingZeros64(kings))
+		n += writeQuietTargets(buffer[n:], from, king, KingAttacks[from]&^occupied)
+		n += generateCastlesIntoBuffer(pos, king, from, buffer[n:])
+	}
+	return n
+}
+
+func writeQuietTargets(buffer []Move, from Square, piece Piece, targets uint64) int {
+	n := 0
+	for ; targets != 0; targets &= targets - 1 {
+		to := Square(bits.TrailingZeros64(targets))
+		buffer[n] = NewMove(from, to, piece, NoPiece, NoType, 0)
+		n++
+	}
+	return n
+}
+
 // GenerateCapturesIntoBuffer generates captures into the provided buffer, returning the number of captures added
 func GenerateCapturesIntoBuffer(pos *Position, buffer []Move) int {
-	captureCount := 0
-	turn := pos.Turn()
-
-	if turn == White {
-		if captureCount < len(buffer) {
-			captureCount += generateWhitePawnCapturesIntoBuffer(pos, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, WhiteKnight, generateKnightCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, WhiteBishop, generateBishopCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, WhiteRook, generateRookCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, WhiteQueen, generateQueenCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generateKingCapturesIntoBuffer(pos, WhiteKing, buffer[captureCount:])
-		}
+	board := &pos.Board
+	white, black := board.WhiteOccupancy(), board.BlackOccupancy()
+	occupied := white | black
+	enemy := black
+	var offset Piece
+	var n int
+	if pos.Turn() == White {
+		n = generateWhitePawnCapturesIntoBuffer(pos, buffer)
 	} else {
-		if captureCount < len(buffer) {
-			captureCount += generateBlackPawnCapturesIntoBuffer(pos, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, BlackKnight, generateKnightCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, BlackBishop, generateBishopCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, BlackRook, generateRookCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generatePieceCapturesIntoBuffer(pos, BlackQueen, generateQueenCapturesIntoBuffer, buffer[captureCount:])
-		}
-		if captureCount < len(buffer) {
-			captureCount += generateKingCapturesIntoBuffer(pos, BlackKing, buffer[captureCount:])
-		}
+		enemy = white
+		offset = BlackPawn - WhitePawn
+		n = generateBlackPawnCapturesIntoBuffer(pos, buffer)
 	}
 
-	return captureCount
+	knight := WhiteKnight + offset
+	for pieces := board.pieces[knight]; pieces != 0 && n < len(buffer); pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeCaptureTargets(board, buffer[n:], Square(from), knight, KnightAttacks[from]&enemy)
+	}
+	bishop := WhiteBishop + offset
+	for pieces := board.pieces[bishop]; pieces != 0 && n < len(buffer); pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeCaptureTargets(board, buffer[n:], Square(from), bishop, GetBishopAttacks(from, occupied)&enemy)
+	}
+	rook := WhiteRook + offset
+	for pieces := board.pieces[rook]; pieces != 0 && n < len(buffer); pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeCaptureTargets(board, buffer[n:], Square(from), rook, GetRookAttacks(from, occupied)&enemy)
+	}
+	queen := WhiteQueen + offset
+	for pieces := board.pieces[queen]; pieces != 0 && n < len(buffer); pieces &= pieces - 1 {
+		from := bits.TrailingZeros64(pieces)
+		n += writeCaptureTargets(board, buffer[n:], Square(from), queen, GetQueenAttacks(from, occupied)&enemy)
+	}
+	king := WhiteKing + offset
+	if kings := board.pieces[king]; kings != 0 && n < len(buffer) {
+		from := bits.TrailingZeros64(kings)
+		n += writeCaptureTargets(board, buffer[n:], Square(from), king, KingAttacks[from]&enemy)
+	}
+	return n
+}
+
+func writeCaptureTargets(board *Bitboard, buffer []Move, from Square, piece Piece, targets uint64) int {
+	n := 0
+	for ; targets != 0 && n < len(buffer); targets &= targets - 1 {
+		to := Square(bits.TrailingZeros64(targets))
+		buffer[n] = NewMove(from, to, piece, board.PieceAt(to), NoType, Capture)
+		n++
+	}
+	return n
 }
 
 // Helper functions for buffer-based generation
@@ -938,22 +986,6 @@ func generatePieceMovesIntoBuffer(pos *Position, piece Piece, generator func(*Po
 	}
 
 	return moveCount
-}
-
-func generatePieceCapturesIntoBuffer(pos *Position, piece Piece, generator func(*Position, Square, []Move) int, buffer []Move) int {
-	captureCount := 0
-	if len(buffer) == 0 {
-		return 0
-	}
-	pieceBitboard := pos.Board.PieceOccupancy(piece)
-
-	for pieceBitboard != 0 && captureCount < len(buffer) {
-		square := Square(bits.TrailingZeros64(pieceBitboard))
-		captureCount += generator(pos, square, buffer[captureCount:])
-		pieceBitboard &^= SquareMask[int(square)]
-	}
-
-	return captureCount
 }
 
 // Buffer-based piece generators (using existing move generation - safe fallback)
@@ -994,40 +1026,6 @@ func generateRookMovesIntoBuffer(pos *Position, from Square, buffer []Move) int 
 
 func generateQueenMovesIntoBuffer(pos *Position, from Square, buffer []Move) int {
 	return generateSlidingMovesIntoBuffer(pos, from, queenDirections, buffer)
-}
-
-func generateKnightCapturesIntoBuffer(pos *Position, from Square, buffer []Move) int {
-	count := 0
-	if len(buffer) == 0 {
-		return 0
-	}
-	attacks := KnightAttacks[from]
-	piece := pos.Board.PieceAt(from)
-	enemyPieces := pos.Board.BlackOccupancy()
-	if piece.Color() == Black {
-		enemyPieces = pos.Board.WhiteOccupancy()
-	}
-	attacks &= enemyPieces
-	for attacks != 0 && count < len(buffer) {
-		to := Square(bits.TrailingZeros64(attacks))
-		capturedPiece := pos.Board.PieceAt(to)
-		buffer[count] = NewMove(from, to, piece, capturedPiece, NoType, Capture)
-		count++
-		attacks &^= SquareMask[int(to)]
-	}
-	return count
-}
-
-func generateBishopCapturesIntoBuffer(pos *Position, from Square, buffer []Move) int {
-	return generateSlidingCapturesIntoBuffer(pos, from, bishopDirections, buffer)
-}
-
-func generateRookCapturesIntoBuffer(pos *Position, from Square, buffer []Move) int {
-	return generateSlidingCapturesIntoBuffer(pos, from, rookDirections, buffer)
-}
-
-func generateQueenCapturesIntoBuffer(pos *Position, from Square, buffer []Move) int {
-	return generateSlidingCapturesIntoBuffer(pos, from, queenDirections, buffer)
 }
 
 func generateWhitePawnMovesIntoBuffer(pos *Position, buffer []Move) int {
@@ -1418,7 +1416,11 @@ func generateKingMovesIntoBuffer(pos *Position, piece Piece, buffer []Move) int 
 		count++
 		attacks &^= SquareMask[int(to)]
 	}
-	// Castling (pseudo-legal)
+	return count + generateCastlesIntoBuffer(pos, piece, from, buffer[count:])
+}
+
+func generateCastlesIntoBuffer(pos *Position, piece Piece, from Square, buffer []Move) int {
+	count := 0
 	if piece == WhiteKing && from == E1 {
 		if pos.HasTag(WhiteCanCastleKingSide) && pos.Board.PieceAt(F1) == NoPiece && pos.Board.PieceAt(G1) == NoPiece && pos.Board.PieceAt(H1) == WhiteRook {
 			buffer[count] = NewMove(E1, G1, WhiteKing, NoPiece, NoType, KingSideCastle)
@@ -1437,32 +1439,6 @@ func generateKingMovesIntoBuffer(pos *Position, piece Piece, buffer []Move) int 
 			buffer[count] = NewMove(E8, C8, BlackKing, NoPiece, NoType, QueenSideCastle)
 			count++
 		}
-	}
-	return count
-}
-
-func generateKingCapturesIntoBuffer(pos *Position, piece Piece, buffer []Move) int {
-	count := 0
-	if len(buffer) == 0 {
-		return 0
-	}
-	kingBB := pos.Board.PieceOccupancy(piece)
-	if kingBB == 0 {
-		return 0
-	}
-	from := Square(bits.TrailingZeros64(kingBB))
-	attacks := KingAttacks[from]
-	enemy := pos.Board.BlackOccupancy()
-	if piece.Color() == Black {
-		enemy = pos.Board.WhiteOccupancy()
-	}
-	attacks &= enemy
-	for attacks != 0 && count < len(buffer) {
-		to := Square(bits.TrailingZeros64(attacks))
-		captured := pos.Board.PieceAt(to)
-		buffer[count] = NewMove(from, to, piece, captured, NoType, Capture)
-		count++
-		attacks &^= SquareMask[int(to)]
 	}
 	return count
 }

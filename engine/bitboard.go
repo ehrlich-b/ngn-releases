@@ -206,7 +206,9 @@ func (b *Bitboard) Move(src, dest Square, sourcePiece, destinationPiece Piece) {
 		return
 	}
 
-	b.Clear(dest, destinationPiece)
+	if destinationPiece != NoPiece {
+		b.Clear(dest, destinationPiece)
+	}
 	if sourcePiece == NoPiece {
 		b.mailbox[uint8(dest)] = NoPiece
 	} else if validPiece(sourcePiece) {

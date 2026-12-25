@@ -12,6 +12,7 @@ import (
 
 const (
 	pairedEncoding        = "ngn-paired-v1"
+	pairedMagic           = "NGP1"
 	pairedVersion         = 1
 	pairedAlignment       = 32
 	pairedBuckets         = 8
@@ -68,22 +69,17 @@ func pairedStride(inputs int) int {
 	return (inputs + pairedAlignment - 1) &^ (pairedAlignment - 1)
 }
 
-func loadPairedWeights(s EvalSpec, path string) (*NGNN1Network, error) {
+func readPairedWeights(s EvalSpec, f *os.File) (*NGNN1Network, error) {
 	kind, err := s.pairedHeadKind()
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("NGP1: %w", err)
-	}
-	defer f.Close()
 	var header [pairedHeaderSize]byte
 	if _, err := io.ReadFull(f, header[:]); err != nil {
 		return nil, fmt.Errorf("NGP1 header: %w", err)
 	}
 	le := binary.LittleEndian
-	if string(header[:4]) != "NGP1" || le.Uint32(header[4:8]) != pairedVersion {
+	if string(header[:4]) != pairedMagic || le.Uint32(header[4:8]) != pairedVersion {
 		return nil, fmt.Errorf("NGP1: unsupported magic or version")
 	}
 	width := s.Widths[0]

@@ -4,42 +4,50 @@ NGN is a UCI chess engine written in Go by every LLM released since 2025, at
 the request of Bryan Ehrlich. It started as an LLM benchmark and has become a
 serious attempt at a top-10 chess engine and the top chess engine written in
 Go. It brings together the best published techniques from the open-source
-engines we know of, implemented in NGN's own code. Version 0.5.0 has a new tree
-search and plays with a larger NGN-trained network embedded in the executable;
-no sidecar is needed.
+engines we know of, implemented in NGN's own code. Version 0.6.0 has a new
+network that sees which pieces attack which, a faster search and Syzygy
+tablebase support. The network is embedded in the executable; no sidecar is
+needed.
 
-**How we're doing (December 21, 2026):** NGN 0.5.0 is now ranked on CCRL Blitz,
+**How we're doing (December 25, 2026):** 0.6.0 is new and not on the CCRL lists yet. NGN 0.5.0 is ranked on CCRL Blitz,
 at 3643 ±15 from 1,028 games: 64th among single-CPU engines. On CCRL 40/15 it is
-provisionally 3548 ±54 from 56 games: about 55th, and roughly 62 Elo short of
+provisionally 3548 ±54 from 56 games: about 56th, and roughly 62 Elo short of
 the top 10, which starts at 3610. Among engines written in Go it is first on
 both lists, ahead of Rodent V 1.2.
 
 ## Strength
 
 **CCRL Blitz.** NGN 0.5.0 (1 CPU) is ranked **#74 at 3643 ±15** from 1,028 games
-on the list computed December 20, 2026
+on the list computed December 22, 2026
 ([engine page](https://computerchess.org.uk/404/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.5.0%2064-bit)).
 That counts each engine once, by its best version. Among single-CPU engines it
 is 64th; the top 10 there starts at 3759.
 
 **CCRL 40/15.** NGN 0.5.0 (1 CPU) is listed at **3548 ±54** from its first 56
-games on the list computed December 18, 2026
+games on the list computed December 24, 2026
 ([engine page](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.5.0%2064-bit)).
 That is provisional; CCRL ranks an entry once it has 200 games. NGN 0.3.0
-(1 CPU) is ranked **#138-139 at 3430 ±28** from 235 games
+(1 CPU) is ranked **#139-140 at 3430 ±28** from 235 games
 ([engine page](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=NGN%200.3.0%2064-bit)).
 
 **Where that is.** Counting each engine once, by its best version, 3548 would
-place NGN about 55th among single-CPU engines on the 40/15 list (about 69th
+place NGN about 56th among single-CPU engines on the 40/15 list (about 70th
 counting multi-CPU builds). That is level with 2020's state of the art: on the
 same list Stockfish 11 (January 2020) is 3491 and Stockfish 12 (September 2020,
 the first Stockfish with an NNUE network) is 3542. We're still pushing.
 
 **Go.** NGN is the highest-rated chess engine written in Go on both CCRL Blitz
 and CCRL 40/15. On Blitz, NGN 0.5.0's 3643 ±15 is ahead of Rodent V 1.2 at
-3542 ±13. On 40/15, its 3548 ±54 is ahead of Rodent V 1.2 at 3469 ±18. The error
+3543 ±13. On 40/15, its 3548 ±54 is ahead of Rodent V 1.2 at 3469 ±18. The error
 ranges don't overlap on either list. None of the engines rated above NGN is written in Go, as
 far as their published sources show.
+
+**0.6.0 against engines near 10th place (our own testing).** This build scored 48.7% over 300 games against Crownd 1.0, Hobbes 4.0, Integral v8, pawnocchio 2.0.1 and Viridithas 20.0.0: 2 wins, 288 draws and 10 losses, or -9 Elo [-18, -2]. Those five are 8th to 13th on CCRL's 40/15 single-CPU list, at 3608 to 3611. The games were one thread at 40 moves in 450 seconds on a Ryzen 7 9800X3D, about CCRL's 40/15 pace, with 3-5-piece tablebases except against Hobbes. This is not a CCRL rating.
+
+**0.6.0 against 0.5.0 (our own testing, 60+0.5, one thread):** +66.8 Elo
+[+54, +80] over 400 games, without tablebases. The release build searches about 1.5 times as
+many positions a second as the build that played that match (about 1.4 times on
+processors without AVX-512), and picks the same moves in a 100-position check.
 
 **0.5.0 against 0.4.0 (our own testing, 10+0.1, one thread):** +183 Elo [+170, +197] over 1,000 games.
 
@@ -56,87 +64,87 @@ measured **3582 [3542, 3623]**. A longer 120+1 run against three of those
 anchors stopped early at 368 games, at 3629 [3593, 3665].
 
 For scale: CCRL 40/15 ratings run lower than Blitz ratings (Stockfish 19 is
-3649 on 40/15 and 3806 on Blitz). The same kind of local calibration put 0.3.0
+3649 on 40/15 and 3805 on Blitz). The same kind of local calibration put 0.3.0
 at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3430.
 
-## 0.5.0 contents
+## 0.6.0 contents
 
 - **Engine:** NGN search, board, move generation, hashing, time management and
   NNUE inference, with the Go runtime and standard library. No external Go modules.
-  The default search is new in 0.5.0: a staged move picker, history and
-  correction-history tables, and new pruning, reduction and extension rules.
-  The previous search remains in the source; `SearchV2=0` selects it.
-- **Network:** NGNN3, 8 mirrored king-context buckets × 768 piece-square inputs,
-  1,280 hidden units per perspective (1280×2 SCReLU), 8 material output buckets.
-  SHA-256 `c9983a6a48ca2300c0518d6a2891b0bc24cad85251c4d5f1e36eb0f42ba6cb4d`
-  (15,772,292 bytes). NGN's PyTorch trainer trained it from scratch for 60
-  epochs; no other engine's trained network is included. Its king-bucket layout
-  is Rodent V's king-bucket table, credited in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
-- **Training data:** public Leela Chess Zero training positions, search scores and
-  game results, distributed by
+  The search is tuned further than 0.5.0's and runs faster. Syzygy tablebase probing in `internal/syzygy` is MIT-licensed
+  code by Ronald de Man, basil00 and Jon Dart. No tablebase files are included.
+- **Network:** 768 hidden units per perspective. The inputs are pieces on squares
+  with 16 mirrored king buckets, 1,488 pawn pairs and 50,416 piece threats; the
+  output has 8 material buckets. SHA-256
+  `a3b04ca8cf9e2724a8f0fbaa202093c0154eb5fa9f10ee4a41faec4743ac3f68`
+  (60,382,628 bytes). NGN's PyTorch trainer trained it from scratch; no other
+  engine's trained network is included. The pawn-pair and threat inputs are the
+  Stockfish developers' designs, credited in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
+- **Training data:** 9.0 billion positions scored by Stockfish and Leela Chess
+  Zero, from
   [official-stockfish/master-binpacks](https://huggingface.co/datasets/official-stockfish/master-binpacks)
-  as the ODbL files farseerT76 and T60T70wIsRightFarseer; 0.4.0's T80 archive
-  is not an input. The training record and corpus content pins are documented
-  in [data provenance and method](docs/TRAINING-METHOD.md)
-  and [data notice](LICENSES/TRAINING-DATA.txt).
-- **Evaluation:** the embedded NGNN3 network is the default. `UseNNUE=false`
+  and [linrock/test80-2024](https://huggingface.co/datasets/linrock/test80-2024).
+  Files, hashes and licenses are in [docs/TRAINING-DATA.md](docs/TRAINING-DATA.md);
+  every change made to them is in [docs/TRAINING-METHOD.md](docs/TRAINING-METHOD.md).
+- **Evaluation:** the embedded network is the default. `UseNNUE=false`
   selects NGN's classical evaluation. `EvalFile` can select another NGN network.
 - **Source:** engine and trainer, small owned test fixtures, license texts,
   the PGO build profile, and the release network and parameter profile in
   `engine/candidate_assets/`. Research operations and opponent engines are excluded.
 
 The engine uses published chess-programming techniques. [NOTICE](NOTICE) and
-[docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) credit the 0.5.0 king-bucket table and
+[docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) carry the credits for this release and
 preserve dated origins and named credits for earlier releases.
-[Release notes](RELEASE-NOTES-v0.5.0.md) describe changes.
+[Release notes](RELEASE-NOTES-v0.6.0.md) describe changes.
 
 ## UCI options
 
-The 0.5.0 engine advertises these options at startup:
+The 0.6.0 engine advertises these options at startup:
 
 ```text
 option name Hash type spin default 128 min 1 max 1024
 option name Threads type spin default 1 min 1 max 64
+option name MultiPV type spin default 1 min 1 max 64
+option name SyzygyPath type string default <empty>
+option name SyzygyProbeDepth type spin default 1 min 1 max 100
+option name Syzygy50MoveRule type check default true
+option name SyzygyProbeLimit type spin default 7 min 0 max 7
 option name Move Overhead type spin default 100 min 0 max 5000
 option name W2ScoreTime type spin default 0 min 0 max 1
 option name OwnBook type check default false
 option name EvalFile type string default <embedded>
 option name UseNNUE type check default true
+option name PP3WideThreats type check default true
 ```
 
-`W2ScoreTime` 1 scales the time budget by how the search score moves between
-iterations; the default 0 leaves it off, as in 0.4.0.
+`SyzygyPath` is a folder of Syzygy tablebase files. `PP3WideThreats` must stay on
+with the embedded network. `W2ScoreTime` 1 scales the time budget by how the
+search score moves between iterations; the default 0 leaves it off.
 
-Search and time-management parameters are not advertised but are still accepted by
-`setoption`; start the engine with the environment variable `NGN_TUNABLES=1` to list
-them all. `SearchV2` selects the search: 1 (the default) is the 0.5.0 search, 0 the
-previous one. Tuning values are integer parameters; change them only for controlled
-experiments.
+The search's own settings are fixed in the release build, which is part of its
+speed. To change them for an experiment, build without the `ngn_candidate` tag;
+`setoption` then accepts them, and the environment variable `NGN_TUNABLES=1`
+lists them.
 
 Pondering is not advertised. If a GUI sends `go ponder` or `go infinite` anyway,
 `bestmove` waits for `stop` or `ponderhit`.
 
 ## Build
 
-Go 1.21.2 or newer is required. The commands below target x86-64-v3 (AVX2).
+Go 1.21.2 or newer and Python 3 are required. The release build targets
+x86-64-v3 (AVX2) and embeds the network and parameter profile from
+`engine/candidate_assets/`:
 
 ```sh
-GOAMD64=v3 go build -trimpath -tags=ngn_candidate -ldflags "-X main.releaseVersion=0.5.0" -o ngn .
-GOOS=windows GOARCH=amd64 GOAMD64=v3 go build -trimpath -tags=ngn_candidate -ldflags "-X main.releaseVersion=0.5.0" -o ngn.exe .
+python3 scripts/build_candidate.py build --goos linux --net engine/candidate_assets/net.nnue \
+  --profile engine/candidate_assets/profile.txt --out ngn --no-vcs
 ```
 
-Every build embeds the release network and parameter profile,
-`engine/candidate_assets/net.nnue` and `engine/candidate_assets/profile.txt`.
-The `ngn_candidate` tag only changes the recorded build setting; it is in the
-commands above because the release binaries were built with it.
+For Windows, use `--goos windows --out ngn.exe`. A plain `go build` also works
+and searches the same way, but it's slower.
 
-For byte-identical builds from checkouts with different publication histories,
-set `GOFLAGS=-buildvcs=false`; source archives contain no VCS metadata.
-Use the same Go version, CGO setting and bundled `default.pgo` for comparisons.
-The 0.5.0 release binaries were built with Go 1.27.3 and
-`CGO_ENABLED=0 GOAMD64=v3 go build -trimpath -buildvcs=false -tags=ngn_candidate -ldflags "-X main.releaseVersion=0.5.0"`
-(with `GOOS=windows GOARCH=amd64` for Windows). With those settings, this
-source rebuilds them byte for byte: Linux `ngn` SHA-256 `1c47078666c7d3af78d4c9c18f7252ed335bdffc60fe7b96f213f90bfdb83199`,
-Windows `ngn.exe` SHA-256 `3c2e78b9d158cfb8db7d1489f9ff24d26637c1536112913e2940eae1d89ab8ae`.
+The 0.6.0 release binaries were built with Go 1.27.3. With that version, this
+source rebuilds them byte for byte: Linux `ngn` SHA-256 `5cadb94b0f2de8c45fb21020178fdd06b9efdbfb09ef1f5c17e20dea62129379`,
+Windows `ngn.exe` SHA-256 `d651e7011ea7539db3f3b4838d763a5c0210ddcecc7eedc52e9546c256330db9`.
 
 GPL-3.0-only; see [LICENSE](LICENSE) and [LICENSE-GRANT.txt](LICENSE-GRANT.txt).

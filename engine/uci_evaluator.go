@@ -11,17 +11,19 @@ import (
 const uciEvaluatorHCE = "hce"
 
 type uciEvaluatorDefaults struct {
-	backend, file string
-	useNNUE       bool
+	backend, file           string
+	useNNUE, pp3wideThreats bool
 }
 type uciEvaluatorConfig struct {
-	backend, file string
-	useNNUE       bool
-	network       *NGNN1Network
-	sf17          *sf17Network
-	spec          *EvalSpec
-	scalePct      float64
-	sf17Post      bool
+	backend, file, fileSHA256 string
+	useNNUE                   bool
+	usePP3WideThreats         bool
+	pp3wideThreats            *pp3wideThreatWeights
+	network                   *NGNN1Network
+	sf17                      *sf17Network
+	spec                      *EvalSpec
+	scalePct                  float64
+	sf17Post                  bool
 }
 
 func newUCIEvaluatorConfig() uciEvaluatorConfig { return uciEvaluatorConfig{backend: uciEvaluatorHCE} }
@@ -59,18 +61,25 @@ func (uci *UCIEngine) ConfigureStartupEvaluator(backend, path string) error {
 
 // ConfigureEmbeddedNNUEStartup selects the embedded network before Run. An empty,
 // <empty> or <embedded> EvalFile reselects it, so GUIs that echo option defaults
-// keep the network; UseNNUE=false still selects the HCE.
+// keep the network; UseNNUE=false still selects the HCE. An embedded NGP2 v4
+// network carries its own threat table and can only be selected with
+// PP3WideThreats=true, so that option starts, and is advertised, as true.
 func (uci *UCIEngine) ConfigureEmbeddedNNUEStartup() error {
 	network, err := LoadDefaultNet()
 	if err != nil {
 		return err
 	}
+	return uci.configureEmbeddedNNUE(network)
+}
+
+func (uci *UCIEngine) configureEmbeddedNNUE(network *NGNN1Network) error {
 	if err := uci.searcher.SelectNGNN1Evaluator(network); err != nil {
 		return err
 	}
+	wide := network.fileThreats() != nil
 	uci.lifecycleMu.Lock()
-	uci.evaluatorConfig = uciEvaluatorConfig{backend: uciEvaluatorHCE, file: DefaultNetName, useNNUE: true, network: network}
-	uci.startupDefaults = uciEvaluatorDefaults{backend: uciEvaluatorHCE, file: DefaultNetName, useNNUE: true}
+	uci.evaluatorConfig = uciEvaluatorConfig{backend: uciEvaluatorHCE, file: DefaultNetName, useNNUE: true, usePP3WideThreats: wide, network: network}
+	uci.startupDefaults = uciEvaluatorDefaults{backend: uciEvaluatorHCE, file: DefaultNetName, useNNUE: true, pp3wideThreats: wide}
 	uci.embeddedNet = network
 	uci.researchEvaluatorLocked = true
 	uci.lifecycleMu.Unlock()
@@ -132,31 +141,24 @@ func (uci *UCIEngine) loadEvaluatorConfig(config uciEvaluatorConfig, path string
 	uci.lifecycleMu.Lock()
 	embedded := uci.embeddedNet
 	uci.lifecycleMu.Unlock()
-	config.file, config.network, config.sf17 = path, nil, nil
-	var err error
+	config.file, config.fileSHA256, config.network, config.sf17 = path, "", nil, nil
 	if embedded != nil && (path == "" || strings.EqualFold(path, DefaultNetName)) {
 		config.network, config.file = embedded, DefaultNetName
 	} else if path != "" {
-		if config.spec == nil {
-			config.network, err = LoadNGNN1(path)
-		} else {
-			var net describedNet
-			net, err = config.spec.loadWeights(path)
-			config.network, config.sf17 = net.ngn, net.sf17
+		net, err := loadEvalFile(path, config.spec)
+		if err != nil {
+			uci.sendEvalOptionError(output, "%v; keeping current evaluator", err)
+			return
 		}
-		if err != nil && embedded != nil {
-			config.network, config.file = embedded, DefaultNetName
-		}
+		config.network, config.sf17, config.fileSHA256 = net.ngn, net.sf17, net.sha256
+	}
+	if err := uci.selectNNUEConfig(config); err != nil {
+		uci.sendEvalOptionError(output, "%v; keeping current evaluator", err)
+		return
 	}
 	uci.lifecycleMu.Lock()
 	uci.evaluatorConfig = config
 	uci.lifecycleMu.Unlock()
-	uci.applyNNUEConfig(config, output)
-	if err != nil && embedded != nil {
-		uci.sendEvalOptionError(output, "%v; using embedded network", err)
-	} else if err != nil {
-		uci.sendEvalOptionError(output, "%v; using hce", err)
-	}
 }
 
 func (uci *UCIEngine) handleSF17Option(name, value string, output io.Writer) {
@@ -203,21 +205,44 @@ func (uci *UCIEngine) handleUseNNUEOption(value string, output io.Writer) {
 }
 
 func (uci *UCIEngine) applyNNUEConfig(config uciEvaluatorConfig, output io.Writer) {
-	var err error
+	if err := uci.selectNNUEConfig(config); err != nil {
+		uci.sendEvalOptionError(output, "%v", err)
+	}
+}
+
+func (uci *UCIEngine) selectNNUEConfig(config uciEvaluatorConfig) error {
+	if config.network != nil && config.network.fileThreats() != nil {
+		if !config.usePP3WideThreats || config.pp3wideThreats != nil {
+			return fmt.Errorf("NGP2 v4 requires PP3WideThreats=true without a side table")
+		}
+		if config.useNNUE {
+			return uci.searcher.SelectNGNN1Evaluator(config.network)
+		}
+	}
 	if config.useNNUE && config.sf17 != nil {
 		scale := config.sf17.scale()
 		if config.scalePct != 0 {
 			scale = config.scalePct / 100
 		}
-		err = uci.searcher.selectSF17Evaluator(config.sf17, scale, config.sf17Post)
-	} else if config.useNNUE && config.network != nil {
-		err = uci.searcher.SelectNGNN1Evaluator(config.network)
-	} else {
-		err = uci.searcher.SelectHCEEvaluator()
+		return uci.searcher.selectSF17Evaluator(config.sf17, scale, config.sf17Post)
 	}
-	if err != nil {
-		uci.sendEvalOptionError(output, "%v", err)
+	if config.useNNUE && config.network != nil {
+		var threats *pp3wideThreatWeights
+		if config.usePP3WideThreats && config.network.hasPP3Wide() && supportedThreatWidth(config.network.hidden) {
+			threats = config.pp3wideThreats
+			if threats == nil {
+				if config.network.hidden == 512 {
+					threats = zero512()
+				} else {
+					threats = zero768()
+				}
+			} else if threats.width != config.network.hidden {
+				return fmt.Errorf("PP3Wide threats: network width mismatch")
+			}
+		}
+		return uci.searcher.selectNGNN1Evaluator(config.network, threats)
 	}
+	return uci.searcher.SelectHCEEvaluator()
 }
 
 func (uci *UCIEngine) handleEvalDiagnostic(output io.Writer, showFile bool) {
@@ -231,12 +256,19 @@ func (uci *UCIEngine) handleEvalDiagnostic(output io.Writer, showFile bool) {
 	if backend == EvaluatorBackendPairedName {
 		policy = "raw-NGP1"
 	}
+	if backend == EvaluatorBackendNGP2Name {
+		policy = "raw-NGP2"
+	}
 	uci.sendUCIMessage(output, fmt.Sprintf(
 		"info string eval backend %s score_cp %d pov side-to-move policy %s correction-history excluded",
 		backend, score, policy,
 	))
 	if showFile && backend != uciEvaluatorHCE {
-		uci.sendUCIMessage(output, "info string eval file "+uci.evaluatorConfigSnapshot().file)
+		config := uci.evaluatorConfigSnapshot()
+		if config.fileSHA256 != "" {
+			uci.sendUCIMessage(output, "info string eval sha256 "+config.fileSHA256)
+		}
+		uci.sendUCIMessage(output, "info string eval file "+config.file)
 	}
 	if sf17Available && backend == evaluatorBackendName(evaluatorBackendSF17) {
 		uci.searcher.sessionMu.Lock()
@@ -261,4 +293,51 @@ func (uci *UCIEngine) researchEvaluatorIsLocked() bool {
 	uci.lifecycleMu.Lock()
 	defer uci.lifecycleMu.Unlock()
 	return uci.researchEvaluatorLocked
+}
+
+// SetPP3WideThreatWeights installs a private copy of the H768 or H512
+// coefficients in T50416 row order. Nil restores the all-zero side table.
+// The PP3WideThreats UCI option controls whether evaluation uses the table.
+func (uci *UCIEngine) SetPP3WideThreatWeights(weights []int8) error {
+	var table *pp3wideThreatWeights
+	if weights != nil {
+		width := len(weights) / pp3wideThreatFeatures
+		if !supportedThreatWidth(width) || len(weights) != width*pp3wideThreatFeatures {
+			return fmt.Errorf("PP3Wide threats: expected 50416 rows of width 512 or 768")
+		}
+		for _, w := range weights {
+			if w < -126 || w > 126 {
+				return fmt.Errorf("PP3Wide threats: coefficient outside [-126,126]")
+			}
+		}
+		table = &pp3wideThreatWeights{width, append([]int8(nil), weights...)}
+	}
+	uci.joinSearch(true)
+	config := uci.evaluatorConfigSnapshot()
+	config.pp3wideThreats = table
+	return uci.commitThreatConfig(config)
+}
+
+func (uci *UCIEngine) handlePP3WideThreatsOption(value string, output io.Writer) {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value != "true" && value != "false" {
+		uci.sendEvalOptionError(output, "PP3WideThreats expects true or false")
+		return
+	}
+	uci.joinSearch(true)
+	config := uci.evaluatorConfigSnapshot()
+	config.usePP3WideThreats = value == "true"
+	if err := uci.commitThreatConfig(config); err != nil {
+		uci.sendEvalOptionError(output, "%v", err)
+	}
+}
+
+func (uci *UCIEngine) commitThreatConfig(config uciEvaluatorConfig) error {
+	if err := uci.selectNNUEConfig(config); err != nil {
+		return err
+	}
+	uci.lifecycleMu.Lock()
+	uci.evaluatorConfig = config
+	uci.lifecycleMu.Unlock()
+	return nil
 }

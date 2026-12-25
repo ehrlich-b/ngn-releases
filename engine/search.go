@@ -140,6 +140,11 @@ type TunableParam struct {
 var TunableSearchParams = []TunableParam{
 	{"CorrBoundGuard", &CorrBoundGuard, 0, 0, 1},
 	{"NNUERule50", &NNUERule50, 0, 0, 1},
+	{"NGP2_PsqtPct", &ngp2PsqtPct, 85, 0, 200},
+	{"NGP2_PosPct", &ngp2PosPct, 110, 0, 200},
+	{"NGP2_MatBase", &ngp2MatBase, 0, 0, 20000},
+	{"NGP2_MatRef", &ngp2MatRef, 7800, 1, 20000},
+	{"NGP2_Rule50", &ngp2Rule50, 0, 0, 1000},
 	{"EvalStackRaw", &EvalStackRaw, 0, 0, 1},
 	{"TTRule50Guard", &TTRule50Guard, 0, 0, 100},
 	{"QPVTTCut", &QPVTTCut, 0, 0, 1},
@@ -602,6 +607,114 @@ func staticExchangeEvaluation(pos *Position, move Move) int {
 	return gain[0]
 }
 
+// Packed moves carry four-bit pieces. Derive every entry from the scalar SEE
+// weights, including the king value and the empty piece.
+var seeThresholdWeights = func() [16]int {
+	var weights [16]int
+	for p := range weights {
+		weights[p] = int(Piece(p).seeWeight())
+	}
+	return weights
+}()
+
+// seeGe tests the same exchange as staticExchangeEvaluation without building its
+// gain array. After each recapture, gain is the material balance for the mover.
+func seeGe(pos *Position, move Move, threshold int) bool {
+	if move.IsCastle() {
+		return threshold <= 0
+	}
+
+	gain := seeThresholdWeights[move.CapturedPiece()]
+	mover := move.MovingPiece()
+	pieceOnSquare := seeThresholdWeights[mover]
+	if promotion := move.PromoType(); promotion != NoType {
+		pieceOnSquare = seeThresholdWeights[GetPiece(promotion, mover.Color()).lowNibble()]
+		gain += pieceOnSquare - seeThresholdWeights[WhitePawn]
+	}
+	// The opponent can decline the first recapture, and the mover can
+	// decline the following one even if the opponent takes the piece.
+	if gain < threshold {
+		return false
+	}
+	nextGain := gain - pieceOnSquare
+	if nextGain >= threshold {
+		return true
+	}
+
+	target := int(move.Destination()) & 63
+	board := &pos.Board
+	occupied := (board.occupiedByColor[White] | board.occupiedByColor[Black]) &^ SquareMask[move.Source()]
+	if move.IsEnPassant() {
+		captured := target - 8
+		if mover.Color() == Black {
+			captured = target + 8
+		}
+		occupied &^= SquareMask[captured]
+	}
+	occupied |= SquareMask[target]
+
+	pieces := &board.pieces
+	queen := pieces[WhiteQueen] | pieces[BlackQueen]
+	diagonal := queen | pieces[WhiteBishop] | pieces[BlackBishop]
+	straight := queen | pieces[WhiteRook] | pieces[BlackRook]
+	// WhitePawnAttackers holds the squares from which a white pawn attacks.
+	attackers := WhitePawnAttackers[target]&pieces[WhitePawn] | BlackPawnAttackers[target]&pieces[BlackPawn] |
+		KnightAttacks[target]&(pieces[WhiteKnight]|pieces[BlackKnight]) |
+		KingAttacks[target]&(pieces[WhiteKing]|pieces[BlackKing]) |
+		diagonal&GetBishopAttacks(target, occupied) | straight&GetRookAttacks(target, occupied)
+
+	color := mover.Color().Other()
+	meets := true
+	// Keep the original 32-entry limit, attacker ordering and king weights.
+	for depth := 1; depth < 32; depth++ {
+		attackers &= occupied
+		ours := attackers & board.occupiedByColor[color&1]
+		if ours == 0 {
+			break
+		}
+		var base Piece
+		if color == Black {
+			base = 6
+		}
+		piece, from := base+WhitePawn, uint64(0)
+		for ; piece <= base+WhiteKing; piece++ {
+			if from = pieces[piece] & ours; from != 0 {
+				break
+			}
+		}
+		if from == 0 {
+			break
+		}
+
+		// Until the outcomes agree, the side to recapture prefers doing
+		// so. If both stopping and the next recapture yield the same
+		// answer, one side can secure that answer without another lookup.
+		meets = !meets
+		gain = nextGain
+		pieceOnSquare = seeThresholdWeights[piece]
+		if meets {
+			nextGain = gain - pieceOnSquare
+		} else {
+			nextGain = gain + pieceOnSquare
+		}
+		if (nextGain >= threshold) == meets {
+			return meets
+		}
+		occupied &^= from & -from
+		// Only a piece on a line to the target can uncover another attacker behind it.
+		switch piece - base {
+		case WhitePawn, WhiteBishop:
+			attackers |= diagonal & GetBishopAttacks(target, occupied)
+		case WhiteRook:
+			attackers |= straight & GetRookAttacks(target, occupied)
+		case WhiteQueen, WhiteKing:
+			attackers |= diagonal&GetBishopAttacks(target, occupied) | straight&GetRookAttacks(target, occupied)
+		}
+		color = color.Other()
+	}
+	return meets
+}
+
 // getAttackers returns a bitboard of all pieces attacking the given square
 func getAttackers(pos *Position, square Square) uint64 {
 	attackers := uint64(0)
@@ -801,7 +914,10 @@ type searchFrame struct {
 const searchFramePoolSize = 256
 
 type SearchInfo struct {
+	s2diag s2Diag
+	v2EvalCheckScratch
 	Nodes            uint64
+	TBHits           uint64
 	EffectiveThreads int
 	Depth            int
 	SelDepth         int // Maximum ply reached including quiescence
@@ -813,6 +929,7 @@ type SearchInfo struct {
 	PV               [MaximumDepth]Move // Principal variation array
 	PVLength         int                // Length of current PV
 	Hashfull         int                // Permille occupancy sampled with the completed PV
+	rootMoveNodes    map[Move]uint64    // Cumulative nodes per root move when time management asks for them
 
 	// Static eval per ply (white-to-move perspective of the node) for the
 	// improving heuristic; indexed by ply like PV.
@@ -934,6 +1051,8 @@ type SearchInfo struct {
 	pendingChild       bool
 	lastTimedNodes     uint64
 
+	finalTournamentMove bool
+
 	ExcludedMove Move // Move to exclude during singular search
 	ExcludedPly  int  // ply at which ExcludedMove applies (the singular verification root)
 
@@ -955,6 +1074,8 @@ type SearchInfo struct {
 
 	nodePublisher      *searchNodePublisher
 	lastPublishedNodes uint64
+	rootSearch         rootSearchOptions
+	rootLines          []rootPVLine
 
 	// Reusable per-invocation move buffers (docs/10 T1). Frames is allocated once per
 	// search; FrameDepth counts the active buffer leases. A same-ply re-search
@@ -1042,6 +1163,13 @@ func (info *SearchInfo) checkSearchTime(depth int, site timeCheckSite) bool {
 	if info.TimeManager == nil {
 		return false
 	}
+	if info.finalTournamentMove {
+		// Check the clock even on shallow passes that end before the normal polling interval.
+		if info.RootDepth == 1 {
+			return info.finalMoveDeadlineReached()
+		}
+		return info.TimeManager.checkSearchTime(depth, site, true)
+	}
 	if NodeCountOnce == 0 {
 		return info.TimeManager.shouldStopSearchAt(depth, site)
 	}
@@ -1058,13 +1186,43 @@ func (info *SearchInfo) checkSearchTime(depth int, site timeCheckSite) bool {
 	return info.TimeManager.checkSearchTime(depth, site, due)
 }
 
+func (info *SearchInfo) finalMoveDeadlineReached() bool {
+	return info.finalTournamentMove && info.TimeManager.checkSearchTime(info.RootDepth, timeCheckHardOnly, true)
+}
+
 // DepthCallback is called after each depth completes during iterative deepening
 type DepthCallback func(info *SearchInfo)
+
+type rootSearchOptions struct {
+	v2EvalCheckOptions
+	syzygy  syzygyOptions
+	moves   []Move // nil allows all legal root moves
+	multiPV int
+}
+
+type rootPVLine struct {
+	move  Move
+	score int
+	pv    []Move
+	nodes uint64 // nodes under this move in the pass that chose it
+}
 
 type iterativeSearchOptions struct {
 	advanceTTAge     bool
 	effectiveThreads int
 	nodePublisher    *searchNodePublisher
+	rootSearch       rootSearchOptions
+}
+
+func (info *SearchInfo) rootNodeFraction(move Move, bestNodes, attemptStart uint64) float64 {
+	total := info.Nodes - attemptStart
+	if info.rootMoveNodes != nil {
+		bestNodes, total = info.rootMoveNodes[move], info.Nodes
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(bestNodes) / float64(total)
 }
 
 func searchIterativeDeepeningUnsafe(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, control *SearchControl, history *workerHistory, evaluator *workerEvaluator, tt *Cache) *SearchInfo {
@@ -1075,6 +1233,7 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 	if timeManager != nil {
 		// Also reset for API searches reusing a manager without reconfiguring clocks.
 		timeManager.scoreTime.reset()
+		timeManager.resetIterationGrowth()
 	}
 	if options.advanceTTAge {
 		tt.AdvanceAge()
@@ -1105,14 +1264,16 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 		evaluator:        evaluator,
 		tt:               tt,
 		nodePublisher:    options.nodePublisher,
+		rootSearch:       options.rootSearch,
 	}
+	info.finalTournamentMove = timeManager != nil && timeManager.timeControl == Tournament && timeManager.movesToGo == 1
 	defer info.publishNodesIfDue(true)
 	if callback != nil {
 		defer refreshSearchReport(pos, info)
 	}
 
 	info.snapshotGameRepetitions(pos)
-	seedRootStaticEval(pos, info)
+	seedRootStaticEval(pos, info, v2EvalCheckEnabled && SearchV2 != 0)
 	if T1104Cuckoo != 0 {
 		info.RepStack[0], info.RepStackLen = pos.Hash(), 1
 	}
@@ -1129,6 +1290,9 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 		}
 		info.observeTermination(searchTerminationTerminal)
 		return info
+	}
+	if timeManager != nil && tmCumulativeNodes != 0 {
+		info.rootMoveNodes = make(map[Move]uint64, len(moves))
 	}
 
 	if SearchV2 != 0 {
@@ -1344,6 +1508,9 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 					break
 				}
 				moveNodes := info.Nodes - nodesBefore // T1e: this root move's subtree node cost
+				if info.rootMoveNodes != nil {
+					info.rootMoveNodes[move] += moveNodes
+				}
 
 				if score > iterationBestScore {
 					iterationBestScore = score
@@ -1369,6 +1536,10 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 			// land in the in-window branch below and overwrite the good move — the root
 			// cause of catastrophic time-pressure blunders.
 			if info.Stopped {
+				break
+			}
+			if info.finalMoveDeadlineReached() {
+				info.Stopped = true
 				break
 			}
 			// Pseudo-legal generation can be non-empty even when every move is
@@ -1449,15 +1620,7 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 				previousScore = iterationBestScore
 				iterationComplete = true
 				if info.TimeManager != nil {
-					// T1e: fraction of this attempt's nodes spent inside the best move's
-					// subtree. totalAttemptNodes is the exact sum of the per-move deltas
-					// (info.Nodes only advances inside the move loop), so the fraction is
-					// bestMoveNodes/totalAttemptNodes in (0,1]. Feeds nodeEffortFactor.
-					totalAttemptNodes := info.Nodes - attemptStartNodes
-					bestMoveNodeFraction := 0.0
-					if totalAttemptNodes > 0 {
-						bestMoveNodeFraction = float64(bestMoveNodes) / float64(totalAttemptNodes)
-					}
+					bestMoveNodeFraction := info.rootNodeFraction(iterationBestMove, bestMoveNodes, attemptStartNodes)
 					info.TimeManager.ReportCompletedIteration(bestMoveChanged, attempts == 1, bestMoveNodeFraction, iterationBestScore)
 					info.TimeManager.observeCompletedIteration(currentDepth, attempts)
 				}
@@ -1504,7 +1667,9 @@ func searchIterativeDeepeningWorkerUnsafe(pos *Position, maxDepth int, timeManag
 func refreshSearchReport(pos *Position, info *SearchInfo) {
 	info.PVLength = 0
 	clear(info.PV[:])
-	if info.BestMove != EmptyMove && info.Depth > 0 {
+	if len(info.rootLines) > 0 {
+		info.PVLength = copy(info.PV[:], info.rootLines[0].pv)
+	} else if info.BestMove != EmptyMove && info.Depth > 0 {
 		maxLength := info.Depth
 		if maxLength < 32 {
 			maxLength = 32
@@ -1512,7 +1677,7 @@ func refreshSearchReport(pos *Position, info *SearchInfo) {
 		if maxLength > len(info.PV) {
 			maxLength = len(info.PV)
 		}
-		pv := extractPVFromTT(info.tt, pos, info.BestMove, maxLength, info.evaluator.Identity().backend)
+		pv := extractPVFromTT(info.tt, pos, info.BestMove, maxLength, info.v2ClockKeys())
 		info.PVLength = copy(info.PV[:], pv)
 	}
 	info.Hashfull = info.tt.Consumed()
@@ -1528,7 +1693,7 @@ func refreshSearchReport(pos *Position, info *SearchInfo) {
 // The position is mutated during the walk and restored before return. Caller
 // must run this only after a search iteration has completed (no concurrent
 // search writes).
-func extractPVFromTT(tt *Cache, pos *Position, firstMove Move, maxLength int, backend evaluatorBackend) []Move {
+func extractPVFromTT(tt *Cache, pos *Position, firstMove Move, maxLength int, clockDependent bool) []Move {
 	if maxLength <= 0 || firstMove == EmptyMove {
 		return nil
 	}
@@ -1594,7 +1759,7 @@ func extractPVFromTT(tt *Cache, pos *Position, firstMove Move, maxLength int, ba
 	hash := pos.Hash()
 	repetitions[hash]++
 	for !pvPositionTerminal(pos, repetitions[hash]) && len(pv) < maxLength {
-		ttMove, _, _, ttNodeType, ttHit, _ := tt.Get(searchTTKey(hash, pos.HalfMoveClock, backend))
+		ttMove, _, _, ttNodeType, ttHit, _ := tt.Get(searchTTKey(hash, pos.HalfMoveClock, clockDependent))
 		if !ttHit || ttMove == EmptyMove || ttNodeType != Exact {
 			break
 		}
@@ -1638,6 +1803,7 @@ func pvDrawTerminal(pos *Position, repetitionCount int) bool {
 func searchFixedUnsafe(pos *Position, depth int, timeManager *TimeManager, control *SearchControl, history *workerHistory, evaluator *workerEvaluator, tt *Cache) *SearchInfo {
 	if timeManager != nil {
 		timeManager.scoreTime.reset()
+		timeManager.resetIterationGrowth()
 	}
 	// Allocate buffers once for the entire search tree
 	var moveBuffer [256]Move
@@ -1682,7 +1848,7 @@ func searchFixedUnsafe(pos *Position, depth int, timeManager *TimeManager, contr
 	}
 
 	info.snapshotGameRepetitions(pos)
-	seedRootStaticEval(pos, info)
+	seedRootStaticEval(pos, info, false)
 	if T1104Cuckoo != 0 {
 		info.RepStack[0], info.RepStackLen = pos.Hash(), 1
 	}
@@ -1818,7 +1984,7 @@ func improvingVsPrevTurn(stack *[MaximumDepth]int, ply int, staticEval int) bool
 // computed "is my eval positive" rather than "is my eval trending up". The value
 // mirrors the non-check branch of alphaBetaPV (raw eval plus all three
 // correction tables); a root in check has no static eval and seeds the sentinel.
-func seedRootStaticEval(pos *Position, info *SearchInfo) {
+func seedRootStaticEval(pos *Position, info *SearchInfo, searchV2 bool) {
 	if isInCheck(pos, pos.Turn()) {
 		info.StaticEvalStack[0] = unknownStaticEval
 		info.alternateEvalStack[0] = unknownStaticEval
@@ -1828,7 +1994,12 @@ func seedRootStaticEval(pos *Position, info *SearchInfo) {
 	corrIdx := pawnCorrectionIndex(pos.Board.pieces[WhitePawn], pos.Board.pieces[BlackPawn])
 	nonPawnCorrIdx := nonPawnCorrectionIndex(pos.Board.WhiteOccupancy()&^pos.Board.pieces[WhitePawn], pos.Board.BlackOccupancy()&^pos.Board.pieces[BlackPawn])
 	minorCorrIdx := minorCorrectionIndex(pos.Board.pieces[WhiteKnight]|pos.Board.pieces[WhiteBishop], pos.Board.pieces[BlackKnight]|pos.Board.pieces[BlackBishop])
-	info.StaticEvalStack[0] = info.history.moreCorrection(pos, EmptyMove) + info.evaluator.searchStaticEval(pos) + info.history.correctionValue(stm, corrIdx) + info.history.nonPawnCorrectionValue(stm, nonPawnCorrIdx) + info.history.minorCorrectionValue(stm, minorCorrIdx)
+	correction := info.history.moreCorrection(pos, EmptyMove)
+	score := info.evaluator.searchStaticEval(pos)
+	if v2EvalCheckEnabled && searchV2 {
+		info.checkV2Eval(nil, pos, score)
+	}
+	info.StaticEvalStack[0] = correction + score + info.history.correctionValue(stm, corrIdx) + info.history.nonPawnCorrectionValue(stm, nonPawnCorrIdx) + info.history.minorCorrectionValue(stm, minorCorrIdx)
 	info.alternateEvalStack[0] = info.StaticEvalStack[0]
 }
 
@@ -1849,15 +2020,15 @@ func (info *SearchInfo) snapshotGameRepetitions(pos *Position) {
 
 // TT bounds back up clock-dependent evaluations when NNUE damping is enabled.
 // Scope them by clock and keep the usual board hash for repetition detection.
-func searchTTKey(hash uint64, halfMoveClock uint8, backend evaluatorBackend) uint64 {
-	if NNUERule50 != 0 && backend != evaluatorBackendHCE {
+func searchTTKey(hash uint64, halfMoveClock uint8, clockDependent bool) uint64 {
+	if clockDependent {
 		hash ^= (uint64(halfMoveClock) + 1) * 0x9e3779b97f4a7c15
 	}
 	return hash
 }
 
 func (info *SearchInfo) ttKey(hash uint64, halfMoveClock uint8) uint64 {
-	return searchTTKey(hash, halfMoveClock, info.evaluator.Identity().backend)
+	return searchTTKey(hash, halfMoveClock, info.evaluator.Identity().usesNNUEClockDamping())
 }
 
 func (info *SearchInfo) prefetchTT(pos *Position) {

@@ -17,6 +17,26 @@ func ngnn16HasAVX512() bool
 //go:noescape
 func ngnn16RefreshRowsAVX512(acc []int16, removed, added []*int16)
 
+// ngnn16RefreshRows adds and subtracts whole lists of rows. It holds a block of
+// lanes in registers while it reads every row, so acc is loaded and stored once.
+func ngnn16RefreshRows(acc []int16, removed, added []*int16) {
+	switch {
+	case ngnn16UseAVX512 && len(acc)%768 == 0:
+		pp3wideThreatApplyAVX512(acc, acc, removed, added, nil, nil, len(acc))
+	case ngnn16UseAVX512:
+		ngnn16RefreshRowsAVX512(acc, removed, added)
+	case len(acc)%128 == 0:
+		pp3wideThreatApply(acc, acc, removed, added, nil, nil, len(acc))
+	default:
+		for _, row := range removed {
+			ngnn16SubRow(acc, unsafe.Slice(row, len(acc)))
+		}
+		for _, row := range added {
+			ngnn16AddRow(acc, unsafe.Slice(row, len(acc)))
+		}
+	}
+}
+
 // Exact word arithmetic, including modular intermediate overflow. Each row
 // has H elements, H is a positive multiple of 16. Source and destination
 // either alias exactly or are disjoint; accesses may be unaligned.

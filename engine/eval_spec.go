@@ -2,12 +2,14 @@ package engine
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strings"
 )
 
 // EvalSpec describes a supported evaluation architecture and its weight encoding.
@@ -28,8 +30,9 @@ type EvalSpec struct {
 }
 
 type describedNet struct {
-	ngn  *NGNN1Network
-	sf17 *sf17Network
+	ngn    *NGNN1Network
+	sf17   *sf17Network
+	sha256 string
 }
 
 const evalSpecMaxBytes = 64 << 10
@@ -186,20 +189,79 @@ func (s EvalSpec) validateNGN() error {
 	return nil
 }
 
+func loadEvalFile(path string, spec *EvalSpec) (describedNet, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return describedNet{}, err
+	}
+	defer f.Close()
+
+	net, err := readEvalFile(f, spec)
+	if err != nil {
+		return describedNet{}, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return describedNet{}, err
+	}
+	digest := sha256.New()
+	if _, err := io.Copy(digest, f); err != nil {
+		return describedNet{}, err
+	}
+	net.sha256 = fmt.Sprintf("%x", digest.Sum(nil))
+	return net, nil
+}
+
+func readEvalFile(f *os.File, spec *EvalSpec) (describedNet, error) {
+	// Inspect and decode the same open file. Native signatures take priority
+	// over a staged raw descriptor, even if a prefix has the expected raw size.
+	var prefix [32]byte
+	size, err := f.ReadAt(prefix[:], 0)
+	if err != nil && err != io.EOF {
+		return describedNet{}, err
+	}
+	magic := string(prefix[:min(size, 4)])
+	switch {
+	case size == 0:
+		return describedNet{}, fmt.Errorf("EvalFile header: %w", io.EOF)
+	case strings.HasPrefix(ngp2Magic, magic) || ngp2HeaderWithoutMagic(prefix[:size]):
+		net, err := readNGP2(f, nil)
+		return describedNet{ngn: net}, err
+	case magic == pairedMagic:
+		if spec == nil || spec.Encoding != pairedEncoding {
+			return describedNet{}, fmt.Errorf("NGP1: matching EvalSpec descriptor required")
+		}
+		return spec.readWeights(f)
+	}
+	if spec != nil && !(spec.Encoding == "ngn-i16le" && ngnnNativeMagic(magic)) {
+		return spec.readWeights(f)
+	}
+	net, err := ReadNGNN1(f)
+	return describedNet{ngn: net}, err
+}
+
 func (s EvalSpec) loadWeights(path string) (describedNet, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return describedNet{}, err
+	}
+	defer f.Close()
+	return s.readWeights(f)
+}
+
+func (s EvalSpec) readWeights(f *os.File) (describedNet, error) {
 	if s.Family == "sf17-layer-stack" {
 		if s.Encoding == pairedEncoding {
-			net, err := loadPairedWeights(s, path)
+			net, err := readPairedWeights(s, f)
 			return describedNet{ngn: net}, err
 		}
-		net, err := loadSF17Weights(s, path)
+		net, err := readSF17File(s, f)
 		return describedNet{sf17: net}, err
 	}
 	if s.Encoding == "ngn-i16le" {
-		net, err := s.loadNGNWeights(path)
+		net, err := s.readNGNWeights(f)
 		return describedNet{ngn: net}, err
 	}
-	n, err := LoadNGNN1(path)
+	n, err := ReadNGNN1(f)
 	if err != nil {
 		return describedNet{}, err
 	}
@@ -217,12 +279,7 @@ type ngnSpecOutput struct {
 	scale   float64
 }
 
-func (s EvalSpec) loadNGNWeights(path string) (*NGNN1Network, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+func (s EvalSpec) readNGNWeights(f *os.File) (*NGNN1Network, error) {
 	width := s.Widths[0]
 	n := &NGNN1Network{
 		// The existing accumulator kernels use 16-lane blocks. Zero padding

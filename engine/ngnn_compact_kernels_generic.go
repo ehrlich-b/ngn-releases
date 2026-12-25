@@ -2,11 +2,18 @@
 
 package engine
 
+import "unsafe"
+
 const ngnn16UseAVX512 = false
 const ngnn16UseAVX2Pairs = false
 
-func ngnn16RefreshRowsAVX512(acc []int16, removed, added []*int16) {
-	panic("AVX-512 refresh requires the amd64 v3 kernels")
+func ngnn16RefreshRows(acc []int16, removed, added []*int16) {
+	for _, row := range removed {
+		ngnn16SubRow(acc, unsafe.Slice(row, len(acc)))
+	}
+	for _, row := range added {
+		ngnn16AddRow(acc, unsafe.Slice(row, len(acc)))
+	}
 }
 
 func ngnn16AddRow(acc, row []int16) {

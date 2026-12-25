@@ -1,4 +1,4 @@
-// Release builds pass -tags=ngn_candidate; in this public tree the tag only changes the recorded build setting.
+// Release builds pass -tags=ngn_candidate; in this public tree the tag selects the release build settings.
 
 package engine
 

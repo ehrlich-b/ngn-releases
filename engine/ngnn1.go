@@ -18,7 +18,7 @@ const (
 	ngnn1ScoreLimit = 24999
 )
 
-// NGNN1Network owns validated, immutable NGNN1/2/3/5/6/7 and NGP1 weights. Workers
+// NGNN1Network owns validated, immutable NGNN1/2/3/5/6/7, NGP1 and NGP2 weights. Workers
 // share this object and keep their own accumulators. All arithmetic remains exact
 // even for the full int16 weight range permitted by the file format.
 type NGNN1Network struct {
@@ -37,6 +37,7 @@ type NGNN1Network struct {
 	residual      *NGNN6Network // immutable version 6 head
 	head7         []ngnn7Head   // immutable version 7 heads, one per output bucket
 	paired        *pairedHead
+	ngp2          *ngp2Network
 	specOutput    *ngnSpecOutput
 	smallOutput   bool // immutable loader-derived bound: every output weight is within [-128, 128]
 }
@@ -53,6 +54,9 @@ func (n *NGNN1Network) valid() bool {
 }
 
 func (n *NGNN1Network) validOutputLayout() bool {
+	if n.ngp2 != nil {
+		return n.buckets == ngp2Buckets && n.hidden%64 == 0
+	}
 	if n.paired != nil {
 		// The NGP1 loader checks all layer sizes and bounds before publication.
 		return n.buckets == pairedBuckets
@@ -78,7 +82,7 @@ func (n *NGNN1Network) bucketCount() int {
 	return n.buckets
 }
 
-// LoadNGNN1 accepts NGNN1/2/3/5/6/7, preserving the original API. No partial network is
+// LoadNGNN1 accepts NGNN1/2/3/5/6/7 and NGP2. No partial network is
 // returned after an I/O, header, length, or checksum error.
 func LoadNGNN1(path string) (*NGNN1Network, error) {
 	f, err := os.Open(path)
@@ -87,6 +91,33 @@ func LoadNGNN1(path string) (*NGNN1Network, error) {
 	}
 	defer f.Close()
 	return ReadNGNN1(f)
+}
+
+func ngnnNativeMagic(magic string) bool {
+	switch magic {
+	case "NGNN", "NGN2", "NGN3", "NGN5", "NGN6", "NGN7":
+		return true
+	default:
+		return false
+	}
+}
+
+// Check regular files before allocating their header-declared payload.
+// Stream readers still get the same length validation from io.ReadFull.
+func checkNetPayloadSize(r io.Reader, size int) error {
+	f, ok := r.(*os.File)
+	if !ok {
+		return nil
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return err
+	}
+	offset, err := f.Seek(0, io.SeekCurrent)
+	if err == nil && info.Size()-offset < int64(size) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // ReadNGNN1 bounds allocation from a validated header before reading weights.
@@ -99,6 +130,8 @@ func ReadNGNN1(r io.Reader) (*NGNN1Network, error) {
 	version, nb, kb, constants := int(binary.LittleEndian.Uint32(header[4:8])), 1, 1, 12
 	var kingMap [64]uint8
 	switch {
+	case string(header[:4]) == ngp2Magic:
+		return readNGP2(r, header)
 	case string(header[:4]) == "NGN7":
 		return readNGNN7(r, header)
 	case string(header[:4]) == "NGN6" && version == 6:
@@ -150,6 +183,9 @@ func ReadNGNN1(r io.Reader) (*NGNN1Network, error) {
 		return nil, fmt.Errorf("NGNN1: invalid quantization constants")
 	}
 	size := len(header) + 2*(kb*ngnn1Features*h+h+nb*2*h) + nb*4 + 4
+	if err := checkNetPayloadSize(r, size-len(header)); err != nil {
+		return nil, fmt.Errorf("NGNN1 weights: %w", err)
+	}
 	data := make([]byte, size)
 	copy(data, header)
 	if _, err := io.ReadFull(r, data[len(header):]); err != nil {
@@ -214,7 +250,7 @@ func (n *NGNN1Network) row(feature int) []int16 {
 }
 
 // refresh writes White then Black, independently of engine Color numbering.
-// int32 covers B1 + all 64 squares at the extreme int16 weight values.
+// int32 covers the bias, all piece rows and all possible pawn pairs.
 func (n *NGNN1Network) refresh(pos *Position, accum []int32) {
 	if n.version == 5 {
 		for p, color := range [...]Color{White, Black} {
@@ -235,6 +271,11 @@ func (n *NGNN1Network) refresh(pos *Position, accum []int32) {
 			if validPiece(piece) {
 				ngnn1AddRow(a, n.row(context.feature(ngnn1Feature(piece, Square(square), color))))
 			}
+		}
+		if n.hasPP3Wide() {
+			pp3wideBoardPawns(&pos.Board).visit(pp3widePawnRanks, p, context.mirror, func(row int) {
+				ngnn1AddRow(a, n.pp3wideRow(row))
+			})
 		}
 	}
 }
@@ -354,17 +395,27 @@ type ngnn1Frame struct {
 }
 
 type ngnn1State struct {
-	network      *NGNN1Network
-	stack        []int32
-	compactStack []int16
-	wideView     []int32 // diagnostic access only; search reads compact frames directly
-	frames       []ngnn1Frame
-	refreshCache []ngnn3CacheEntry
-	pending      []ngnnCompactPending
+	network         *NGNN1Network
+	stack           []int32
+	compactStack    []int16
+	wideView        []int32 // diagnostic access only; search reads compact frames directly
+	frames          []ngnn1Frame
+	refreshCache    []ngnn3CacheEntry
+	pending         []ngnnCompactPending
+	compactDeltas   []ngnn1Delta            // Eager deltas for the non-deferred path.
+	compactPosition Position                // scratch for pending compact refreshes
+	psqtStack       [][2][ngp2Buckets]int32 // Indexed by the frame's physical slot.
+	ngp2Eval        ngp2EvalState
+	pp3wide         *pp3wideState
+	threats         *pp3wideThreatState
+}
+
+func (s *ngnn1State) compactInput() bool {
+	return s.network.compactInput && (s.threats == nil || !s.threats.wide)
 }
 
 func (s *ngnn1State) at(depth int) []int32 {
-	if s.network.compactInput {
+	if s.compactInput() {
 		s.materializeCompact(depth)
 		return s.compactView(depth)
 	}
@@ -372,7 +423,7 @@ func (s *ngnn1State) at(depth int) []int32 {
 }
 
 func (s *ngnn1State) ensure(depth int) {
-	if s.network.compactInput {
+	if s.compactInput() {
 		s.ensureCompact(depth)
 		return
 	}
@@ -397,18 +448,63 @@ func (s *ngnn1State) ensure(depth int) {
 		}
 		s.stack = next
 		s.frames = frames
+		s.ensurePSQT(plies)
+		s.growPP3Wide(plies)
+	}
+}
+
+func (s *ngnn1State) ensurePSQT(plies int) {
+	if s.network.ngp2 != nil && s.network.ngp2.psqt != nil {
+		psqt := make([][2][ngp2Buckets]int32, plies)
+		copy(psqt, s.psqtStack)
+		s.psqtStack = psqt
+	}
+}
+
+func (s *ngnn1State) pushPSQT(depth int, delta *ngnn1Delta, mask uint8) {
+	rows := s.network.ngp2.psqt
+	parent := &s.psqtStack[s.frames[depth-1].slot]
+	child := &s.psqtStack[depth]
+	for p := 0; p < 2; p++ {
+		if mask&(1<<p) == 0 {
+			continue
+		}
+		acc := &child[p]
+		if delta.removes >= 1 && delta.removes <= 2 && delta.adds >= 1 && delta.adds <= 2 {
+			removed, added := &ngp2ZeroPSQT, &ngp2ZeroPSQT
+			if delta.removes == 2 {
+				removed = &rows[delta.remove[p][1]]
+			}
+			if delta.adds == 2 {
+				added = &rows[delta.add[p][1]]
+			}
+			ngp2MovePSQT(acc, &parent[p], &rows[delta.remove[p][0]], removed, &rows[delta.add[p][0]], added)
+			continue
+		}
+		*acc = parent[p]
+		for _, feature := range delta.remove[p][:delta.removes] {
+			ngp2UpdatePSQT(acc, &rows[feature], -1)
+		}
+		for _, feature := range delta.add[p][:delta.adds] {
+			ngp2UpdatePSQT(acc, &rows[feature], 1)
+		}
 	}
 }
 
 func (s *ngnn1State) reset(pos *Position) {
+	s.ngp2Eval = ngp2EvalState{}
+	if s.threats != nil {
+		s.threats.reset(s.network, pos)
+	}
 	s.ensure(0)
-	if s.network.compactInput {
+	s.recordPP3Wide(0, pos)
+	if s.compactInput() {
 		s.resetCompact(pos)
 		return
 	}
 	if s.network.kingInputs() {
 		for p, color := range [...]Color{White, Black} {
-			s.cachedRefresh(p, s.network.kingContext(pos, color), pos, s.at(0)[p*s.network.hidden:(p+1)*s.network.hidden])
+			s.cachedRefresh(p, s.network.kingContext(pos, color), pos, s.at(0)[p*s.network.hidden:(p+1)*s.network.hidden], 0)
 		}
 		return
 	}
@@ -421,18 +517,33 @@ func (s *ngnn1State) push(depth int, delta ngnn1Delta) {
 
 func (s *ngnn1State) pushPosition(depth int, delta ngnn1Delta, pos *Position) {
 	s.ensure(depth)
-	if s.network.compactInput {
-		s.recordCompact(depth, delta, pos)
+	if s.compactInput() {
+		s.recordCompactDelta(depth, delta, pos)
 		return
 	}
 	if delta.removes == 0 && delta.adds == 0 {
 		s.frames[depth] = s.frames[depth-1]
 		return // Null move: the turn changes; the features do not.
 	}
+	s.recordPP3Wide(depth, pos)
 	width := 2 * s.network.hidden
 	child := s.stack[depth*width : (depth+1)*width]
 	s.frames[depth] = ngnn1Frame{values: child, slot: depth}
 	parent := s.at(depth - 1)
+	if s.psqtStack != nil {
+		s.pushPSQT(depth, &delta, compactBoth&^delta.refreshMask)
+	}
+	if s.threats != nil {
+		s.pushWideThreats(depth, &delta, pos, child, parent)
+		return
+	}
+	s.pushWideRows(depth, &delta, pos, child, parent)
+	if s.pp3wide != nil {
+		s.pushPP3Wide32(depth, compactBoth&^delta.refreshMask, child)
+	}
+}
+
+func (s *ngnn1State) pushWideRows(depth int, delta *ngnn1Delta, pos *Position, child, parent []int32) {
 	n := s.network
 	if delta.refreshMask == 0 && delta.removes == 1 && delta.adds == 1 {
 		ngnn1MovePair(child, parent,
@@ -449,7 +560,7 @@ func (s *ngnn1State) pushPosition(depth int, delta ngnn1Delta, pos *Position) {
 	for p := 0; p < 2; p++ {
 		a := child[p*n.hidden : (p+1)*n.hidden]
 		if delta.refreshMask&(1<<p) != 0 {
-			s.cachedRefresh(p, delta.contexts[p], pos, a)
+			s.cachedRefresh(p, delta.contexts[p], pos, a, depth)
 			continue
 		}
 		src := parent[p*n.hidden : (p+1)*n.hidden]

@@ -36,35 +36,27 @@ func GetGlobalCrashHandler() *CrashHandler {
 	return globalCrashHandler
 }
 
-// NewCrashHandler creates a new crash handler with logging
+// NewCrashHandler creates a crash handler. It touches no file until a panic.
 func NewCrashHandler() *CrashHandler {
-	// Create crash log file
+	return &CrashHandler{}
+}
+
+// open creates the log beside the executable, or uses stderr if it cannot.
+// ch.mutex is held.
+func (ch *CrashHandler) open() {
+	if ch.logger != nil {
+		return
+	}
 	execPath, err := os.Executable()
 	if err != nil {
 		execPath = "./ngn"
 	}
-	execDir := filepath.Dir(execPath)
-
-	logPath := filepath.Join(execDir, "ngn_crashes.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	logPath := filepath.Join(filepath.Dir(execPath), "ngn_crashes.log")
+	ch.logFile, err = os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if err != nil {
-		// Fallback to stderr
-		logFile = os.Stderr
+		ch.logFile = os.Stderr
 	}
-
-	logger := log.New(logFile, "[NGN CRASH] ", log.LstdFlags|log.Lmicroseconds|log.Lshortfile)
-
-	handler := &CrashHandler{
-		logger:  logger,
-		logFile: logFile,
-		crashID: 0,
-	}
-
-	// Log startup
-	handler.logger.Println("=== NGN Crash Handler Initialized ===")
-	handler.logger.Printf("Crash log: %s", logPath)
-
-	return handler
+	ch.logger = log.New(ch.logFile, "[NGN CRASH] ", log.LstdFlags|log.Lmicroseconds|log.Lshortfile)
 }
 
 // SafeRecover provides comprehensive panic recovery with stack traces and context
@@ -73,6 +65,7 @@ func (ch *CrashHandler) SafeRecover(functionName string, context map[string]inte
 		ch.mutex.Lock()
 		ch.crashID++
 		crashID := ch.crashID
+		ch.open()
 		ch.mutex.Unlock()
 
 		// Get stack trace

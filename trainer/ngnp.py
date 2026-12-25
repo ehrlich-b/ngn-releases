@@ -1,10 +1,13 @@
 """Headerless, little-endian NGNP1 records; bounded-memory shard shuffling."""
 
 from dataclasses import dataclass
+from functools import partial
 import glob
 from pathlib import Path
 
 import numpy as np
+
+from trainer.feeder import BlockRead
 
 
 RECORD_DTYPE = np.dtype([
@@ -127,6 +130,15 @@ def encode_record(position: Position, score: int, result: int = 1, ply: int = 40
     return record[0]
 
 
+def _eligible_rows(drop_flags, min_ply, records):
+    return ((records["flags"] & drop_flags) == 0) & (records["ply"] >= min_ply)
+
+
+def _read_shard_block(rows, start, end, mask):
+    block = rows[start:end]
+    return block[mask(block)]
+
+
 class Shards:
     """Memmap many shards, shuffle blocks and records, visit every accepted record.
 
@@ -195,21 +207,45 @@ class Shards:
             raise ValueError("No records survive the filters")
 
     def mask(self, records: np.ndarray) -> np.ndarray:
-        return ((records["flags"] & self.drop_flags) == 0) & (records["ply"] >= self.min_ply)
+        return _eligible_rows(self.drop_flags, self.min_ply, records)
 
-    def batches(self, batch_size: int, seed: int, shuffle: bool = True):
+    def _block_mask(self, block_id, block):
+        return self.mask(block)
+
+    def _worker_mask(self, block_id):
+        return partial(_eligible_rows, self.drop_flags, self.min_ply)
+
+    def _serial_blocks(self, order, rng, shuffle):
+        for block_id in order:
+            shard, start, end = self.blocks[block_id]
+            block = self.maps[shard][start:end]
+            indexes = np.flatnonzero(self._block_mask(block_id, block))
+            if shuffle:
+                rng.shuffle(indexes)
+            yield block[indexes]
+
+    def _worker_blocks(self, order, rng, shuffle, feeder):
+        def jobs():
+            for block_id in order:
+                shard, start, end = self.blocks[block_id]
+                yield block_id, BlockRead(str(self.maps[shard].filename), start, end, RECORD_DTYPE,
+                                          _read_shard_block, (self._worker_mask(block_id),))
+
+        max_rows = max(end - start for _, start, end in self.blocks)
+        for _, records in feeder.blocks(jobs(), max_rows, RECORD_DTYPE):
+            if shuffle:
+                rng.shuffle(records)
+            yield records
+
+    def batches(self, batch_size: int, seed: int, shuffle: bool = True, *, feeder=None):
         if batch_size < 1:
             raise ValueError("Batch size must be positive")
         rng = np.random.default_rng(seed)
-        blocks = rng.permutation(len(self.blocks)) if shuffle else range(len(self.blocks))
+        order = rng.permutation(len(self.blocks)) if shuffle else range(len(self.blocks))
         pending = np.empty(0, dtype=RECORD_DTYPE)
-        for block_id in blocks:
-            shard, start, end = self.blocks[block_id]
-            block = self.maps[shard][start:end]
-            indexes = np.flatnonzero(self.mask(block))
-            if shuffle:
-                rng.shuffle(indexes)
-            records = block[indexes]
+        blocks = (self._serial_blocks(order, rng, shuffle) if feeder is None else
+                  self._worker_blocks(order, rng, shuffle, feeder))
+        for records in blocks:
             if len(pending):
                 take = min(batch_size - len(pending), len(records))
                 pending = np.concatenate((pending, records[:take]))

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"time"
 )
 
@@ -87,12 +88,13 @@ type timeCheckSite uint8
 const (
 	timeCheckActiveSearch timeCheckSite = iota
 	timeCheckIterationAdmission
+	timeCheckHardOnly
 )
 
 // TimeManager handles time allocation and management during search
 type TimeManager struct {
 	timeControl   TimeControl
-	allocatedTime time.Duration // Time allocated for this move (== hardTime for Tournament)
+	allocatedTime time.Duration // Time allocated for this move (the soft target for Tournament)
 	softTime      time.Duration // Tournament soft budget: target before starting a new ID iteration
 	hardTime      time.Duration // Tournament hard ceiling: never exceeded (the anti-flag guarantee)
 	startTime     time.Time
@@ -126,6 +128,9 @@ type TimeManager struct {
 	// lastIterationTime is the wall time the most recently COMPLETED iteration
 	// took; the soft-stop projects the next iteration as a multiple of it.
 	lastIterationTime time.Duration
+	// Two consecutive settled durations sampled on rollover.
+	growthPrevious, growthLast time.Duration
+	iterationSettled           bool
 	// stableIters counts consecutive COMPLETED iterations whose best move was
 	// unchanged AND whose aspiration window held on the first attempt — the
 	// "the decision is settled" signal read by stabilitySoftFactor. The soft budget
@@ -135,8 +140,8 @@ type TimeManager struct {
 	// re-search) — that volatility is the sharpness flag that says "do NOT cut this
 	// search short".
 	stableIters int
-	// bestMoveNodeFraction is the share of the most recently COMPLETED iteration's
-	// search nodes that were spent inside the current best move's subtree (T1e),
+	// bestMoveNodeFraction is the share of search nodes spent inside the best
+	// move's subtree at the latest completed iteration (T1e),
 	// fed by ReportCompletedIteration from the root loop. A high share means the
 	// best move dominated the tree (a confident decision → shrink the soft target
 	// via nodeEffortFactor); a low share means the search had to spread effort
@@ -208,6 +213,7 @@ func (tm *TimeManager) SetTimeControlAt(params SearchParams, isWhite bool, start
 	tm.shouldStop = false
 	tm.iterationStartTime = time.Time{} // Cleared until NewIteration is called
 	tm.lastIterationTime = 0
+	tm.resetIterationGrowth()
 	tm.stableIters = 0
 	tm.bestMoveNodeFraction = 0
 	tm.scoreTime.reset()
@@ -220,10 +226,10 @@ func (tm *TimeManager) SetTimeControlAt(params SearchParams, isWhite bool, start
 	if params.Infinite {
 		tm.timeControl = Infinite
 		tm.allocatedTime = time.Hour * 24 // Effectively infinite
-	} else if params.MoveTime > 0 {
+	} else if params.MoveTime > 0 || params.HasMoveTime {
 		tm.timeControl = TimePerMove
 		tm.allocatedTime = time.Duration(params.MoveTime) * time.Millisecond
-	} else if params.Depth > 0 && (params.WhiteTime == 0 && params.BlackTime == 0) {
+	} else if params.Depth > 0 && !params.HasClock && params.WhiteTime == 0 && params.BlackTime == 0 {
 		tm.timeControl = FixedDepth
 		tm.allocatedTime = time.Second * 30 // Max 30 seconds for fixed depth
 	} else {
@@ -309,13 +315,7 @@ func (tm *TimeManager) observeCompletedIteration(depth, attempts int) {
 //   - hard = min(4·soft, 0.3·usable bank)                 — the rare critical-move
 //     ceiling; the 0.3 cap means one move can never blow the bank (anti-flag).
 func (tm *TimeManager) computeTournamentLimits() {
-	moves := tm.movesToGo
-	if moves <= 0 {
-		moves = tm.estimateMovesRemaining()
-	}
-	if moves < 1 {
-		moves = 1
-	}
+	moves := tm.tournamentMovesRemaining()
 	// Reserve so we never plan into the emergency buffer or the GUI/move overhead.
 	usable := tm.baseTime - tm.emergencyTime - tm.moveOverhead
 	if usable < 0 {
@@ -323,7 +323,12 @@ func (tm *TimeManager) computeTournamentLimits() {
 	}
 	uf := float64(usable)
 
-	soft := uf/float64(moves) + (float64(tuneSoftIncrementPercent)/100)*float64(tm.increment)
+	even := uf / moves
+	if tmMoveShare != 100 && tm.movesToGo > 0 {
+		// Spend more than an even share early in a control, but plan more than 30% of the bank only where the even share does.
+		even = min(even*float64(tmMoveShare)/100, max(even, 0.3*uf))
+	}
+	soft := even + (float64(tuneSoftIncrementPercent)/100)*float64(tm.increment)
 	hard := math.Min(soft*float64(tuneHardSoftMultiplier), uf*(float64(tuneHardBankPercent)/100))
 	if hard < soft {
 		hard = soft // tiny banks: don't let the 0.3 cap fall below the soft target
@@ -336,6 +341,13 @@ func (tm *TimeManager) computeTournamentLimits() {
 		if tm.softTime < floor {
 			tm.softTime = floor
 		}
+	}
+	if timeManagementOptionsEnabled() {
+		// Neither the increment credited after the move nor the minimum search
+		// can be spent if it is outside the remaining bank after overhead.
+		bank := max(0, tm.baseTime-tm.moveOverhead)
+		tm.hardTime = min(tm.hardTime, bank)
+		tm.softTime = min(tm.softTime, tm.hardTime)
 	}
 	tm.allocatedTime = tm.softTime // the normal per-move target (hard is the rare ceiling)
 }
@@ -360,16 +372,66 @@ func (tm *TimeManager) minSearchTime() time.Duration {
 // estimate: phase targets of 30, 25 and 20 moves minus the moves played, floored at 10, so from about move 15 every move
 // may plan a tenth of the bank, which drains a sudden-death clock early. 1 plans over a horizon that shrinks from 40
 // moves to 25 by move 30 and stays there. Under A/B for 0.5.0 (12/1).
-var tmMovesLeft = 0
+const incrementAwareMovesLeft = 2
+
+// tmMoveShare (UCI TMMoveShare) is the soft budget of a move in percent of an even share of the bank, when the GUI sends
+// movestogo. Searches usually end before their soft budget, so at 100 the unspent time piles up for the last moves before
+// the control: in 300 games at 40 moves in 450 s NGN spent 94 s on its first ten moves and 150 s on moves 31 to 40, while
+// the five opponents averaged 143 s and 58 s.
+var tmMoveShare = 100
+
+var (
+	tmMovesLeft       = 0
+	tmMovesLeftMode   = 0
+	tmIncKneePct      = 1
+	tmCumulativeNodes = 1
+)
 
 func init() {
-	TunableSearchParams = append(TunableSearchParams, TunableParam{"TMMovesLeft", &tmMovesLeft, 0, 0, 1})
+	TunableSearchParams = append(TunableSearchParams,
+		TunableParam{"TMMovesLeft", &tmMovesLeft, 0, 0, 1},
+		TunableParam{"TMMovesLeftMode", &tmMovesLeftMode, 0, 0, incrementAwareMovesLeft},
+		TunableParam{"TMIncKneePct", &tmIncKneePct, 1, 1, 100},
+		TunableParam{"TMCumulativeNodes", &tmCumulativeNodes, 1, 0, 1},
+		TunableParam{"TMMoveShare", &tmMoveShare, 100, 50, 300},
+	)
+}
+
+func timeManagementOptionsEnabled() bool {
+	return tmMovesLeftMode == incrementAwareMovesLeft || tmCumulativeNodes != 0 ||
+		tmSoftMinPct != defaultSoftMinPct || tmSoftMaxPct != defaultSoftMaxPct ||
+		tmSoftProjPct != defaultSoftProjPct
+}
+
+func (tm *TimeManager) tournamentMovesRemaining() float64 {
+	if tm.movesToGo > 0 {
+		return float64(tm.movesToGo)
+	}
+	legacy := float64(tm.estimateMovesRemaining())
+	if tmMovesLeftMode != incrementAwareMovesLeft {
+		return legacy
+	}
+	suddenDeath := float64(tm.suddenDeathMovesRemaining())
+	if tm.increment <= 0 {
+		return suddenDeath
+	}
+	if tm.baseTime <= 0 {
+		return legacy
+	}
+	// At the knee or above, use the legacy horizon. Below it, blend linearly
+	// toward the longer sudden-death horizon as the increment approaches zero.
+	weight := min(1, 100*float64(tm.increment)/(float64(tm.baseTime)*float64(tmIncKneePct)))
+	return suddenDeath + weight*(legacy-suddenDeath)
+}
+
+func (tm *TimeManager) suddenDeathMovesRemaining() int {
+	return max(25, 40-tm.movesPlayed/2)
 }
 
 // estimateMovesRemaining estimates how many moves are left in the game
 func (tm *TimeManager) estimateMovesRemaining() int {
 	if tmMovesLeft == 1 {
-		return max(25, 40-tm.movesPlayed/2)
+		return tm.suddenDeathMovesRemaining()
 	}
 	// Be much more optimistic about remaining moves to allow more thinking time
 	remaining := 40 - tm.movesPlayed // Assume shorter games for better time usage
@@ -419,6 +481,13 @@ func (tm *TimeManager) ensureSafeTimeAllocation() time.Duration {
 		}
 	}
 
+	// A fixed move time gives up the overhead, but never more than half of
+	// itself, so that a longer movetime never searches for less.
+	if tm.timeControl == TimePerMove {
+		tm.allocatedTime = max(tm.allocatedTime-tm.moveOverhead, tm.allocatedTime/2)
+		return tm.allocatedTime
+	}
+
 	// Account for move overhead
 	if tm.allocatedTime > tm.moveOverhead {
 		tm.allocatedTime -= tm.moveOverhead
@@ -430,6 +499,11 @@ func (tm *TimeManager) ensureSafeTimeAllocation() time.Duration {
 // ShouldStopSearch determines if search should stop based on time
 // This method can be called frequently without performance penalty - it uses
 // internal rate limiting to only do expensive time checks every N calls
+func (tm *TimeManager) resetIterationGrowth() {
+	tm.growthPrevious, tm.growthLast = 0, 0
+	tm.iterationSettled = false
+}
+
 // NewIteration is called by iterative deepening at the top of each new depth
 // so the soft-stop heuristic can measure how long the current iteration took
 // and project the next one. Without this, ShouldStopSearch's nextIterationEstimate
@@ -441,6 +515,13 @@ func (tm *TimeManager) NewIteration() {
 	if !tm.iterationStartTime.IsZero() {
 		tm.lastIterationTime = tm.nowTime().Sub(tm.iterationStartTime)
 	}
+	if tmIterationGrowth != 0 && tm.timeControl == Tournament && tm.movesToGo > 1 {
+		tm.growthPrevious, tm.growthLast = tm.growthLast, 0
+		if tm.iterationSettled && tm.lastIterationTime > 0 {
+			tm.growthLast = tm.lastIterationTime
+		}
+		tm.iterationSettled = false
+	}
 	tm.iterationStartTime = tm.nowTime()
 }
 
@@ -450,11 +531,9 @@ func (tm *TimeManager) NewIteration() {
 // window on the first try means the choice is settling, so stableIters climbs and
 // shouldStopTournamentSearch shrinks the soft budget. Any best-move change or window
 // break (a fail-high/fail-low re-search) resets it — that volatility is exactly when
-// the search must NOT be cut short. bestMoveNodeFraction (the share of the iteration's
-// nodes spent inside the best move's subtree) is stored unconditionally — it reflects
-// the node distribution of the completed iteration regardless of stability — and is
-// read by nodeEffortFactor. Only the soft target flexes; the hard ceiling never does,
-// so this cannot increase flag risk.
+// the search must NOT be cut short. nodeEffortFactor uses the best move's node
+// share from the final aspiration attempt, or from the whole search when
+// TMCumulativeNodes is enabled.
 //
 // completedScore is optional for callers without an exact root score. An omitted
 // score is unknown and breaks the score trend; aspiration bounds must never be
@@ -463,6 +542,7 @@ func (tm *TimeManager) NewIteration() {
 func (tm *TimeManager) ReportCompletedIteration(bestMoveChanged, windowHeldFirstTry bool, bestMoveNodeFraction float64, completedScore ...int) {
 	tm.scoreTime.report(completedScore)
 	tm.bestMoveNodeFraction = bestMoveNodeFraction
+	tm.iterationSettled = !bestMoveChanged && windowHeldFirstTry
 	if bestMoveChanged || !windowHeldFirstTry {
 		tm.stableIters = 0
 		return
@@ -475,7 +555,7 @@ func (tm *TimeManager) ReportCompletedIteration(bestMoveChanged, windowHeldFirst
 // ReportCompletedIteration) to the multiplier the tournament soft stop applies to
 // softTime. It starts at stabilitySoftMax while the decision is volatile
 // (stableIters == 0) and decays by stabilitySoftSlope per settled iteration, floored
-// at stabilitySoftMin — so a churning root extends the soft target and a settled one
+// at the configured stability floor — so a churning root extends the soft target and a settled one
 // shrinks it and banks the difference for later hard moves. It is symmetric about 1.0
 // (crossover at stableIters == 3 with these constants), NOT the one-sided shrink
 // removed 2026-06-03. Only the soft target flexes; the hard ceiling, the emergency
@@ -486,19 +566,15 @@ const (
 	stabilitySoftSlope = 0.10 // decay per stable iteration (1.0 crossover at stableIters==3)
 )
 
-func (tm *TimeManager) stabilitySoftFactor() float64 {
+func (tm *TimeManager) stabilitySoftFactor(floor float64) float64 {
 	// stableIters is >= 0, so the factor starts at the max and only decreases; only the
 	// lower clamp is needed.
-	f := stabilitySoftMax - stabilitySoftSlope*float64(tm.stableIters)
-	if f < stabilitySoftMin {
-		f = stabilitySoftMin
-	}
-	return f
+	return max(floor, stabilitySoftMax-stabilitySoftSlope*float64(tm.stableIters))
 }
 
 // Soft-budget node-effort scaling (T1e, the Stockfish-style third time signal).
-// nodeEffortFactor maps bestMoveNodeFraction — the share of the last completed
-// iteration's nodes spent inside the best move's subtree (maintained by
+// nodeEffortFactor maps bestMoveNodeFraction — the share of nodes spent inside
+// the best move's subtree (maintained by
 // ReportCompletedIteration) — to the multiplier the tournament soft stop applies to
 // softTime. When the best move owns most of the tree the decision is confident, so
 // the factor shrinks the soft target toward nodeEffortMin and banks the time; when the
@@ -536,20 +612,45 @@ func (tm *TimeManager) nodeEffortFactor() float64 {
 	return factor
 }
 
-// Bounds on the composed soft-target multiplier, also applied after the optional
-// completed-score factor. stabilitySoftFactor and
-// nodeEffortFactor are correlated — a settled best move usually also owns most of the
-// tree — so their raw product (up to 1.30×1.25 = 1.625, down to 0.85×0.85 ≈ 0.7225) is
-// clamped here to stop the two signals from double-counting into a budget that
-// overshoots T1b's proven 1.30 max or undercuts a safe floor. The ceiling sits only a
-// little above 1.30 so node effort adds modest headroom, not a second full extension;
-// the floor sits just below the natural 0.7225 min so the most-confident case still
-// keeps a sane fraction of the budget. The T1a-proven next-iteration projection, the
-// hard ceiling, and the emergency floor are untouched, so the bound cannot flag.
+// Bounds on the combined stability, node-effort and completed-score factors.
 const (
-	softComposedMin = 0.72 // never spend below ~72% of the soft target, even both-signals-confident
-	softComposedMax = 1.40 // never spend above ~140% of it, even both-signals-volatile
+	defaultSoftMinPct  = 72
+	defaultSoftMaxPct  = 140
+	defaultSoftProjPct = 100
 )
+
+var (
+	tmSoftMinPct  = defaultSoftMinPct
+	tmSoftMaxPct  = defaultSoftMaxPct
+	tmSoftProjPct = defaultSoftProjPct
+)
+
+var tmIterationGrowth int
+
+func init() {
+	TunableSearchParams = append(TunableSearchParams,
+		TunableParam{"TMIterationGrowth", &tmIterationGrowth, 0, 0, 1},
+		TunableParam{"TMSoftMinPct", &tmSoftMinPct, defaultSoftMinPct, 0, 100},
+		TunableParam{"TMSoftMaxPct", &tmSoftMaxPct, defaultSoftMaxPct, 100, 300},
+		TunableParam{"TMSoftProjPct", &tmSoftProjPct, defaultSoftProjPct, 0, 100},
+	)
+}
+
+func (tm *TimeManager) tournamentSoftTime() time.Duration {
+	minimum := float64(tmSoftMinPct) / 100
+	stabilityFloor := stabilitySoftMin
+	if minimum < float64(defaultSoftMinPct)/100 {
+		// Let settled positions reach the lower composed floor when the best move owns the tree.
+		stabilityFloor = minimum / nodeEffortMin
+	}
+	composed := tm.stabilitySoftFactor(stabilityFloor) * tm.nodeEffortFactor() * tm.scoreTime.factor()
+	composed = min(max(composed, minimum), float64(tmSoftMaxPct)/100)
+	soft := time.Duration(float64(tm.softTime) * composed)
+	if timeManagementOptionsEnabled() {
+		soft = min(soft, tm.hardTime)
+	}
+	return soft
+}
 
 func (tm *TimeManager) ShouldStopSearch(depth int) bool {
 	return tm.shouldStopSearchAt(depth, timeCheckActiveSearch)
@@ -565,9 +666,21 @@ func (tm *TimeManager) shouldStopSearchAt(depth int, site timeCheckSite) bool {
 }
 
 func (tm *TimeManager) checkSearchTime(depth int, site timeCheckSite, due bool) bool {
-	if tm.shouldStop || due {
+	growth := site == timeCheckIterationAdmission && tmIterationGrowth != 0 &&
+		tm.timeControl == Tournament && tm.movesToGo > 1 &&
+		tm.growthPrevious > 0 && tm.growthLast > tm.growthPrevious
+	if tm.shouldStop || due || growth {
 		now := tm.nowTime()
 		elapsed := now.Sub(tm.startTime)
+		if !tm.shouldStop && !due {
+			// Between ordinary polls, only the new soft projection can stop admission.
+			if tm.tournamentStopReason(depth, elapsed) == searchTerminationNone &&
+				tm.tournamentStopReasonWithGrowth(depth, elapsed, true) == searchTerminationSoftAbort {
+				tm.shouldStop = true
+				tm.observeTermination(searchTerminationSoftAdmission, depth, elapsed)
+			}
+			return tm.shouldStop
+		}
 		tm.lastTimeCheck = now
 
 		switch tm.timeControl {
@@ -582,7 +695,11 @@ func (tm *TimeManager) checkSearchTime(depth int, site timeCheckSite, due bool) 
 				tm.observeTermination(searchTerminationHardDeadline, depth, elapsed)
 			}
 		case Tournament:
-			reason := tm.tournamentStopReason(depth, elapsed)
+			budgetDepth := depth
+			if site == timeCheckHardOnly {
+				budgetDepth = 0
+			}
+			reason := tm.tournamentStopReasonWithGrowth(budgetDepth, elapsed, growth)
 			if reason == searchTerminationSoftAbort && site == timeCheckActiveSearch && tmSoftMidSearch == 0 {
 				reason = searchTerminationNone // a started iteration runs on to the hard limit
 			}
@@ -609,6 +726,21 @@ func (tm *TimeManager) shouldStopTournamentSearch(depth int, elapsed time.Durati
 }
 
 func (tm *TimeManager) tournamentStopReason(depth int, elapsed time.Duration) searchTerminationReason {
+	return tm.tournamentStopReasonWithGrowth(depth, elapsed, false)
+}
+
+// iterationGrowthForecast is called with last > previous > 0. The result fits
+// in uint64 because it is at most twice the largest positive time.Duration.
+func iterationGrowthForecast(last, previous uint64) uint64 {
+	if last >= 2*previous {
+		return 2 * last
+	}
+	hi, lo := bits.Mul64(last, last)
+	forecast, _ := bits.Div64(hi, lo, previous)
+	return forecast
+}
+
+func (tm *TimeManager) tournamentStopReasonWithGrowth(depth int, elapsed time.Duration, growth bool) searchTerminationReason {
 	// Hard ceiling — never exceeded. computeTournamentLimits caps this at 30% of the
 	// usable bank, so a single move can never flag us (the anti-flag guarantee).
 	if elapsed >= tm.hardTime {
@@ -624,45 +756,28 @@ func (tm *TimeManager) tournamentStopReason(depth int, elapsed time.Duration) se
 	if depth < 1 {
 		return searchTerminationNone
 	}
-	// Soft limit: don't START another iteration we can't finish within the soft budget.
-	//
-	// The soft target is scaled by two composed signals — decision stability (T1b,
-	// stabilitySoftFactor) and best-move node effort (T1e, nodeEffortFactor): while the
-	// root's best move is still churning OR the search is spreading nodes across rivals the
-	// position is genuinely hard and earns MORE of the bank; once the choice has settled AND
-	// the best move owns most of the tree it earns LESS and banks the difference for later
-	// hard moves. This REDISTRIBUTES the clock toward the moves that decide games instead of
-	// moving total spend uniformly — both uniform directions are measured regressions: the
-	// one-sided "easy move" shrink removed 2026-06-03 (×0.5/×0.7 on stability) drained whole
-	// games to ~25% of the clock, and spending the FULL soft budget every move measured -7.8
-	// Elo (T1a, 2026-07-02). The bounded scaling here is neither; even the most volatile move
-	// (composed max factor 1.40) still stops below that budget once the ×1 projection is
-	// added. The next-iteration projection, the hard ceiling, and the emergency floor above
-	// are the flag protection and are UNTOUCHED, so this cannot flag.
-	// Compose the two soft-target signals multiplicatively: decision stability (T1b,
-	// stabilitySoftFactor) and node effort (T1e, nodeEffortFactor). Because they are
-	// correlated the raw product is bounded to [softComposedMin, softComposedMax] so
-	// the pair cannot double-count into a budget that overshoots T1b's proven 1.30 max
-	// or undercuts a safe floor. The next-iteration projection, the hard ceiling, and
-	// the emergency floor above are UNCHANGED, so this cannot flag.
-	composed := tm.stabilitySoftFactor() * tm.nodeEffortFactor()
-	// Score loss can extend the existing soft factor, within the same composed
-	// bounds. Hard-deadline and emergency checks above remain independent.
-	composed *= tm.scoreTime.factor()
-	if composed < softComposedMin {
-		composed = softComposedMin
-	}
-	if composed > softComposedMax {
-		composed = softComposedMax
-	}
-	soft := time.Duration(float64(tm.softTime) * composed)
+	// Project the next iteration against the soft target for this position.
+	soft := tm.tournamentSoftTime()
 	if tm.lastIterationTime == 0 {
 		if elapsed >= soft {
 			return searchTerminationSoftAbort
 		}
 		return searchTerminationNone
 	}
-	if elapsed+tm.lastIterationTime > soft {
+	if growth {
+		forecast := iterationGrowthForecast(uint64(tm.growthLast), uint64(tm.growthPrevious))
+		pct := uint64(tmSoftProjPct)
+		projected := forecast/100*pct + forecast%100*pct/100
+		remaining := soft - elapsed
+		if remaining < 0 || projected > uint64(remaining) {
+			return searchTerminationSoftAbort
+		}
+		return searchTerminationNone
+	}
+	// Scale nanoseconds with integer rounding, without multiplying the full duration.
+	pct := time.Duration(tmSoftProjPct)
+	projected := tm.lastIterationTime/100*pct + tm.lastIterationTime%100*pct/100
+	if projected > soft-elapsed {
 		return searchTerminationSoftAbort
 	}
 	return searchTerminationNone

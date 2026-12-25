@@ -45,7 +45,10 @@ Archive training automatically reserves a seeded board-content hash partition
 for validation: `--archive-holdout-modulus 1024` (default) reserves approximately
 1/1024 of positions; `--archive-split-seed` defaults to the training seed.
 Scores/results and unused padding do not affect partitioning, so duplicate
-model inputs cannot cross training and holdout. Initialization scans the board
+occupied boards stay in the same partition. King-bucket feature decoding can
+make file mirrors identical. For a model-disjoint evaluation panel, compare
+the decoded features in side-to-move order and the material bucket against all
+inputs used for training and validation. Initialization scans the board
 bytes to count both partitions exactly and stores sparse indexes in RAM.
 Training and validation share the read-only maps; no full-corpus output is
 written. The finite holdout is cached lazily in RAM (32 bytes per reserved row)
@@ -139,6 +142,65 @@ Epoch throughput includes reads, shuffle, transfers, feature construction,
 forward/backward, AdamW, and clipping, but excludes shard validation and
 checkpoint/export writes. A separate steady rate excludes the first ten
 updates. Both rates are logged.
+
+### Stream binpacks
+
+Build the streamer once and point the trainer at it:
+
+```sh
+CGO_ENABLED=0 go build -o ./binpack-stream ./cmd/binpack-stream
+./binpack-stream validate /data/new.binpack.zst > new-scores.jsonl
+python -m trainer.train --data-format binpack --binpack-command ./binpack-stream \
+  --data /data/legacy.binpack /data/new.binpack.zst --positions-per-epoch 1000000 \
+  --binpack-legacy /data/legacy.binpack="$SOURCE_SHA256" --binpack-conflicts /data/conflicts.bin \
+  --binpack-new /data/new.binpack.zst --binpack-manifest new-scores.jsonl --out runs/binpack
+```
+
+Declare each file matched by `--data` exactly once. Repeat `--binpack-legacy FILE=SHA256`
+for legacy inputs and `--binpack-new FILE` for new inputs. Legacy inputs use
+the original uncompressed source SHA-256 for K4's training-chain split and
+require the original `--binpack-conflicts PATH` ledger. New inputs use the
+board holdout from `--archive-split-seed` and `--archive-holdout-modulus`.
+Run `binpack-stream validate FILE` once per new file and combine the JSON Lines
+entries in one manifest. The command decodes the whole file, counts decoded
+records and skipped VALUE_NONE sentinels, and records the largest non-sentinel
+raw magnitude. Any magnitude above 26624 makes the entry invalid and exits
+with a nonzero status. The digest is for the on-disk file, including compression
+when present. The trainer hashes each new file at startup and requires a valid
+entry for its digest. Keep these files immutable during training. The decoder
+also treats an out-of-range streaming score as fatal, including errors from
+chunks already in flight when the consumer closes the stream.
+
+The validation sample takes up to `--binpack-validation-records` held-out new
+rows from the first epoch-sized prefix.
+
+Use a repeated `--binpack-scale FILE=FACTOR` for sources with fitted raw-score
+scales. The scale defaults to 1. The streamer skips raw VALUE_NONE (32002) and
+rejects any other score outside [-26624, 26624] before filtering positions
+or applying a score conversion. The streamer decodes BINP chunks concurrently
+and uses `/usr/bin/zstd -dc` for compressed inputs. Control random sampling and
+shuffle with `--binpack-keep`, `--binpack-shuffle-records`, and `--seed`.
+The stream continues across epochs, cycles at end of input, and replays the
+seed and input prefix on resume. Use `--feeder-workers 0` for binpack training.
+`--binpack-workers` sets the number of chunk decoders.
+
+Use `--binpack-post-factor FILE=FACTOR` (streamer `--post-factor`) once per
+selected K4 binpack. The finite positive factor defaults to 1. After raw
+scaling, K4 mapping, rounding and the absolute score cutoff of 10000, the
+streamer multiplies the eligible integer score, rounds ties away from zero
+and saturates at [-32768, 32767]. This preserves row membership and order.
+Archives and unlisted files are unchanged. A January Q source cannot take
+a factor, even 1. Only explicit settings appear in `binpack_post_factor`
+in the run config, with resolved paths. Resume compares numeric factors by file, treating
+omitted settings and older checkpoints as 1.
+
+To mix archives with new binpack prefixes, use `--data-format archive` and give
+each binpack both `--binpack-new FILE` and `--binpack-prefix FILE=RECORDS`.
+Specify `--binpack-january FILE` for a prefix with the January producer's Q
+encoding. Its teacher probability is linear in the decoded Q value. The
+other inputs use the K4 centipawn map. To match the legacy T76 labels,
+set `--binpack-scale FILE=1.010455762261643` on each new prefix and omit
+`--binpack-january`.
 
 ## Export and exact integer evaluation
 
@@ -240,6 +302,27 @@ on claim games. Historical integer-validation diagnostics are outside this sourc
 A full H768 corpus diagnostic and any play decision require a completed training
 job; synthetic fixture success establishes no Elo improvement.
 
+## Disagreement weighting
+
+The default `--disagree-mode off` uses the original objective. Use
+`--disagree-mode target --disagree-alpha 4.0` to upweight positions where the
+search score and current evaluation disagree after applying the sigmoid with
+`--k` (default 400). The slope defaults to 0.0, the disagreement clamp
+`--disagree-cap` defaults to 0.25, and `--disagree-noise-ceil` defaults to 0.60.
+Above the noise ceiling, the raw weight is 1. With the suggested slope and
+default thresholds, raw weights range from 1 to 2 and are normalized to
+mean 1 within each minibatch.
+
+Use `--disagree-mode placebo` with the same settings to permute those weights
+within each minibatch using `--seed`, epoch and training step. Both modes
+apply weights only to the evaluation objective. Holdout validation and the
+sigma loss retain their existing objectives.
+
+Active modes report `train_w_min` and `train_w_max` over the epoch.
+`train_w_p95` and `train_ess_ratio` are the minibatch 95th percentile and
+effective sample size ratio averaged over training positions.
+`train_noise_frac` is the fraction of training positions above the noise ceiling.
+
 ## Reproducible owned fixtures and smoke data
 
 ```bash
@@ -260,8 +343,8 @@ job; synthetic fixture success establishes no Elo improvement.
 
 The committed H=32 fixture is 49376 bytes. Its JSON contains 64 FEN/STM
 cases, exact integer cp values, seed, and network SHA256 for independent Go
-parity tests. Generate it on WSL, then copy only the fixture pair back to
-the Mac. The test suite checks byte reproducibility and every committed
+parity tests. Generate it, then commit only the
+fixture pair. The test suite checks byte reproducibility and every committed
 case. Training smoke/throughput results belong in the compact experiment
 note, not in Git as large datasets or checkpoints.
 
@@ -438,3 +521,67 @@ this trainer from a fresh initialization, and no Rodent code or weights are used
 `--stop-after-epoch N` pauses after a complete checkpoint while retaining
 `--epochs` as the original schedule horizon. Resume with the same total epochs
 and training arguments.
+
+## NGNN7 hidden head
+
+`python -m trainer.train --format 7` selects the king-bucketed NGNN3
+transformer and an independent two-layer head per material bucket. The existing
+hidden sizes (multiples of 16 from 16 through 2048), output bucket counts,
+custom king map, and optional king factorizer all apply. Training always uses
+fake quantization with straight-through rounding and division. The float32
+parameters retain gradients while the forward pass uses float64 integer units
+and disables autocast. Export, including `python -m trainer.export`, folds the
+factorizer in float32 before quantizing the merged transformer.
+
+For each position, clamp the two NGNN3 transformer accumulators to `[0,255]`,
+square them, shift right by 9, and concatenate STM first. This represents
+SCReLU in 7-bit units. For the selected material bucket, compute
+`a1 = clamp((L1 @ input + B1) >> 7, 0, 127)` and
+`a2 = clamp((L2 @ a1 + B2) >> 7, 0, 127)`. The L1, L2, and output weights
+are signed int8 at scale 128. Head biases are signed int32 at scale 16384,
+with absolute value at most 8388608. Each head sum fits signed int32, even
+at H2048. The score is `clamp(trunc((O @ a2 + OB) * 400 / 16384), -24999, 24999)`.
+Widen before multiplying by 400. `trainer.refeval` evaluates an exported file
+using independent integer arithmetic. Fake-quantized forward parity is required
+within **0 cp** on the fixture cases.
+
+The little-endian header is `NGN7`, followed by seven uint32 values
+`7, H, KB, NB, 255, 128, 400`, 64 uint8 king map entries, and four uint32
+values `8, 32, 9, 7` for the two widths and shifts. After the 112-byte header
+come the NGNN3 transformer weights `[KB*768,H]` and bias `[H]` as int16.
+Each bucket then stores the following consecutive row-major arrays:
+
+| Coefficients | Type | Shape |
+| --- | --- | --- |
+| L1 | int8 | `[8,2H]` |
+| B1 | int32 | `[8]` |
+| L2 | int8 | `[32,8]` |
+| B2 | int32 | `[32]` |
+| O | int8 | `[32]` |
+| OB | int32 | scalar |
+
+The trailing uint32 is the IEEE CRC32 of all preceding bytes. The eight-unit
+first layer halves the largest head matrix relative to 16 units. At H768 a
+selected bucket reads 12 KiB of L1 weights, with 32 units retained in the
+second layer. The byte activation bound also keeps a pair of signed products
+inside int16 for AVX2 `VPMADDUBSW` and permits unsigned-by-signed VNNI dots.
+
+Regenerate the seeded fixtures with `trainer.make_random_net --format 7`
+using `--hidden 16 --buckets 1` and `--hidden 32 --buckets 8`, with the
+corresponding `--out` and `--evals` in `testdata/ngnn7`. Run
+`python -m unittest trainer.tests.test_ngnn7 -v` to compare both fixture nets,
+the integer reference, and the fake-quantized forward.
+
+## Owned paired heads
+
+Select `--arch paired-stack` for the 16 → 32 → 1 head or `--arch paired-affine`
+for its single-affine ablation. Both use paired, clipped transformer lanes,
+H1024, eight material outputs, the recipe-v2 map, and the .90 score blend by default.
+Set `--king-factorizer` to train with shared king rows and fold them at export.
+Set `--telemetry-every N` to log factor and layer gradients and activation
+statistics every N updates.
+
+The trainer and `python -m trainer.export CHECKPOINT OUTPUT.nnue` write a
+self-contained NGP1 network and its `OUTPUT.nnue.json` descriptor. Evaluate
+the integer network with `python -m trainer.paired_refeval OUTPUT.nnue 'FEN'`.
+NGP1 requires the engine's owned paired-network loader.

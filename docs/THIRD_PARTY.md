@@ -1,4 +1,43 @@
-# Third-party provenance for NGN 0.5.0
+# NGN 0.6.0 binary
+
+| Component | Origin | Terms |
+| --- | --- | --- |
+| Engine code | NGN | GPL-3.0-only ([LICENSE](../LICENSE), [grant](../LICENSE-GRANT.txt)) |
+| Embedded network `a3b04ca8…` | trained from scratch with NGN's `trainer/` | GPL-3.0-only; training data below |
+| Syzygy probing, `internal/syzygy` | Ronald de Man, basil00, Jon Dart | MIT ([LICENSES/Syzygy-MIT.txt](../LICENSES/Syzygy-MIT.txt)) |
+| Go 1.27.3 runtime and standard library | The Go Authors | BSD-style ([LICENSES/Go-LICENSE.txt](../LICENSES/Go-LICENSE.txt)) |
+
+The module has no third-party Go dependencies in the executable. Tablebase files
+and opening books are not distributed.
+
+The network's input features are other people's designs, computed by NGN's own
+code in `engine/` and `trainer/`:
+
+| Design | Origin | What NGN uses |
+| --- | --- | --- |
+| Pawn pairs | the [Stockfish](https://github.com/official-stockfish/Stockfish) developers' `PP_3Wide` feature set (GPL-3.0-or-later) | the 1,488 colored pairs of pawns on the same file or neighboring files, in NGN's own order |
+| Piece threats | the Stockfish developers' `FullThreats` feature set (GPL-3.0-or-later) | 50,416 of its 59,808 rows: without the rows that cannot occur and the second row of each pair that always occurs together |
+| King map | the mirrored king-bucket layouts common to current engines | 16 buckets, `trainer/kb_maps/kb16.json` |
+
+Training data for the embedded network, not distributed with NGN (details in
+[TRAINING-DATA.md](TRAINING-DATA.md), method in
+[TRAINING-METHOD.md](TRAINING-METHOD.md)):
+
+| Data | Origin | Terms |
+| --- | --- | --- |
+| Four files of `official-stockfish/master-binpacks` | Leela Chess Zero and Stockfish data | page tagged `odbl` ([ODbL 1.0](../LICENSES/ODbL-1.0.txt)) |
+| Six files of `linrock/test80-2024` | derived from Leela Chess Zero T80 data | page states no license; Leela's collection is under ODbL 1.0, and NGN treats these files as ODbL because their source is |
+
+The data conversion's conflict filter used the network input layout of Rodent
+V1.2 (Naman Thanki and Pawel Koziol).
+
+The source also ships `trainer/kb_maps/recipe-v2.json`, which 0.6.0's network does
+not use. It is the `kingBucketTable` constant from Rodent V by Naman Thanki and
+Pawel Koziol (GPL-3.0), credited in full below.
+
+Everything below records earlier releases.
+
+# Third-party provenance for NGN 0.5.0 (2026-12-02)
 
 The 2026-12-02 release ships NGN engine/inference code, the NGN-trained embedded
 NGNN3 H1280 network and Go runtime/standard library. The network has 8 mirrored

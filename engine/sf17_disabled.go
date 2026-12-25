@@ -2,7 +2,10 @@
 
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 const sf17Available = false
 const sf17DefaultScalePct = "100"
@@ -15,7 +18,7 @@ func validateSF17Spec(EvalSpec) error {
 	return fmt.Errorf("EvalSpec: sf17-layer-stack requires an ngn_diag_sfnet build without ngn_candidate")
 }
 
-func loadSF17Weights(EvalSpec, string) (*sf17Network, error) {
+func readSF17File(EvalSpec, *os.File) (*sf17Network, error) {
 	return nil, validateSF17Spec(EvalSpec{})
 }
 func (*sf17Network) newWorker() *sf17Worker                    { return nil }

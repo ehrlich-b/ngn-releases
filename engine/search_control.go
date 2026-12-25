@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
@@ -169,6 +170,8 @@ func (e *SearchEngine) ConfigureThreads(count int) error {
 		hashMB = DEFAULT_CACHE_SIZE
 	}
 	if nextTT != nil && modeChanged {
+		e.tt, nextTT = nil, nil
+		debug.FreeOSMemory()
 		nextTT = newCacheWithMode(hashMB, desiredMode)
 	}
 	nextPool := newSearchWorkerPool(nextWorkers)
@@ -214,7 +217,9 @@ func (e *SearchEngine) prepareTTGeneration(generation uint64) *Cache {
 }
 
 // ResizeHash changes this receiver's table while it is idle. The old table is
-// discarded only after the replacement allocation succeeds.
+// returned to the operating system before the replacement is allocated, or
+// repeated resizes hold several tables' worth of memory. Running out of memory
+// ends the process either way.
 func (e *SearchEngine) ResizeHash(megabytes int) error {
 	if err := validateHashMB(megabytes); err != nil {
 		return err
@@ -223,8 +228,11 @@ func (e *SearchEngine) ResizeHash(megabytes int) error {
 	defer e.sessionMu.Unlock()
 	generation := mustAcquireHCEModelUse()
 	defer releaseHCEModelUse()
-	replacement := newCacheWithMode(megabytes, e.ttMode)
-	e.tt = replacement
+	if e.tt != nil {
+		e.tt = nil
+		debug.FreeOSMemory()
+	}
+	e.tt = newCacheWithMode(megabytes, e.ttMode)
 	e.hashMB = megabytes
 	e.ttGeneration = generation
 	e.ttIdentity = e.selectedEvaluatorModel(generation).identity
@@ -310,6 +318,16 @@ func (e *SearchEngine) TTStore(hash uint64, move Move, eval int16, depth int8, n
 	generation := mustAcquireHCEModelUse()
 	defer releaseHCEModelUse()
 	e.prepareTTGeneration(generation).Set(hash, move, eval, depth, nodeType, ttPv)
+}
+
+// PrepareHash does now what the next search would do to the table before it
+// starts: allocate it, or clear it after a change of evaluator.
+func (e *SearchEngine) PrepareHash() {
+	e.sessionMu.Lock()
+	defer e.sessionMu.Unlock()
+	generation := mustAcquireHCEModelUse()
+	defer releaseHCEModelUse()
+	e.prepareTTGeneration(generation)
 }
 
 // NewGame clears game-scoped search state for every configured worker while
@@ -461,7 +479,7 @@ func (e *SearchEngine) SearchIterativeDeepeningWithCallback(pos *Position, maxDe
 	generation := mustAcquireHCEModelUse()
 	defer releaseHCEModelUse()
 	tt := e.prepareTTGeneration(generation)
-	return e.searchIterativeDeepeningLocked(pos, maxDepth, timeManager, callback, nil, generation, tt)
+	return e.searchIterativeDeepeningLocked(pos, maxDepth, timeManager, callback, nil, generation, tt, rootSearchOptions{})
 }
 
 // searchIterativeDeepeningPrepared is used by UCI after it has cleared the
@@ -473,12 +491,16 @@ func (e *SearchEngine) searchIterativeDeepeningPrepared(pos *Position, maxDepth 
 }
 
 func (e *SearchEngine) searchIterativeDeepeningPreparedWithWidth(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int)) *SearchInfo {
+	return e.searchIterativeDeepeningPreparedWithRoot(pos, maxDepth, timeManager, callback, onWidth, rootSearchOptions{})
+}
+
+func (e *SearchEngine) searchIterativeDeepeningPreparedWithRoot(pos *Position, maxDepth int, timeManager *TimeManager, callback DepthCallback, onWidth func(int), rootSearch rootSearchOptions) *SearchInfo {
 	e.sessionMu.Lock()
 	defer e.sessionMu.Unlock()
 	generation := mustAcquireHCEModelUse()
 	defer releaseHCEModelUse()
 	tt := e.prepareTTGeneration(generation)
-	return e.searchIterativeDeepeningLocked(pos, maxDepth, timeManager, callback, onWidth, generation, tt)
+	return e.searchIterativeDeepeningLocked(pos, maxDepth, timeManager, callback, onWidth, generation, tt, rootSearch)
 }
 
 func (e *SearchEngine) SearchFixed(pos *Position, depth int, timeManager *TimeManager) *SearchInfo {
@@ -500,7 +522,7 @@ func (e *SearchEngine) ExtractPVFromTT(pos *Position, firstMove Move, maxLength 
 	defer e.sessionMu.Unlock()
 	generation := mustAcquireHCEModelUse()
 	defer releaseHCEModelUse()
-	return extractPVFromTT(e.prepareTTGeneration(generation), pos, firstMove, maxLength, e.selectedEvaluatorModel(generation).identity.backend)
+	return extractPVFromTT(e.prepareTTGeneration(generation), pos, firstMove, maxLength, e.selectedEvaluatorModel(generation).identity.usesNNUEClockDamping())
 }
 
 // Compatibility wrappers retain the package API and its single default search
