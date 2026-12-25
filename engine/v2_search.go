@@ -9,7 +9,7 @@ import (
 // Search v2: a from-scratch principal-variation searcher selected by the SearchV2 option. It reuses ngn's board,
 // move generation, evaluator stack, transposition table, node accounting and time manager, and owns its own
 // histories, correction history, move picker and per-ply stack.
-// Ideas come from published engines and the literature; the code and every constant are ngn's own.
+// Ideas come from published engines, mostly Stockfish. The code and default settings are ngn's own; see NOTICE.
 
 const (
 	v2MaxPly  = 120

@@ -78,8 +78,8 @@ at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3430.
   output has 8 material buckets. SHA-256
   `a3b04ca8cf9e2724a8f0fbaa202093c0154eb5fa9f10ee4a41faec4743ac3f68`
   (60,382,628 bytes). NGN's PyTorch trainer trained it from scratch; no other
-  engine's trained network is included. The pawn-pair and threat inputs are the
-  Stockfish developers' designs, credited in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
+  engine's trained network is included. The design, inputs and layers both, is
+  Stockfish's, credited in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
 - **Training data:** 9.0 billion positions scored by Stockfish and Leela Chess
   Zero, from
   [official-stockfish/master-binpacks](https://huggingface.co/datasets/official-stockfish/master-binpacks)
@@ -92,7 +92,8 @@ at 3462 against CCRL Blitz 1CPU anchors, and CCRL 40/15 now rates it 3430.
   the PGO build profile, and the release network and parameter profile in
   `engine/candidate_assets/`. Research operations and opponent engines are excluded.
 
-The engine uses published chess-programming techniques. [NOTICE](NOTICE) and
+The search uses published chess-programming techniques, nearly all of them also in
+Stockfish, in NGN's own code with its own tuned settings. [NOTICE](NOTICE) and
 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) carry the credits for this release and
 preserve dated origins and named credits for earlier releases.
 [Release notes](RELEASE-NOTES-v0.6.0.md) describe changes.

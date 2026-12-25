@@ -10,7 +10,7 @@
 The module has no third-party Go dependencies in the executable. Tablebase files
 and opening books are not distributed.
 
-The network's input features are other people's designs, computed by NGN's own
+The network's inputs and layers are other people's designs, computed by NGN's own
 code in `engine/` and `trainer/`:
 
 | Design | Origin | What NGN uses |
@@ -18,6 +18,11 @@ code in `engine/` and `trainer/`:
 | Pawn pairs | the [Stockfish](https://github.com/official-stockfish/Stockfish) developers' `PP_3Wide` feature set (GPL-3.0-or-later) | the 1,488 colored pairs of pawns on the same file or neighboring files, in NGN's own order |
 | Piece threats | the Stockfish developers' `FullThreats` feature set (GPL-3.0-or-later) | 50,416 of its 59,808 rows: without the rows that cannot occur and the second row of each pair that always occurs together |
 | King map | the mirrored king-bucket layouts common to current engines | 16 buckets, `trainer/kb_maps/kb16.json` |
+| Layers after the inputs | Stockfish 17's `nnue_architecture.h` (GPL-3.0-or-later) | pairwise products, 16 outputs squared and clipped with one skipping to the end, 32, 1; eight sets by piece count, each with a piece-square output; 768 units a side |
+
+The search is NGN's own code and settings built from published ideas. Nearly every
+rule in it is also in Stockfish; [NOTICE](../NOTICE) lists them, the optional
+rules that follow Stockfish 17's source, and the other engines studied for ideas.
 
 Training data for the embedded network, not distributed with NGN (details in
 [TRAINING-DATA.md](TRAINING-DATA.md), method in

@@ -25,22 +25,36 @@ Modifications Copyright (c) 2016-2024 by Jon Dart
 The permission notice is in LICENSES/Syzygy-MIT.txt and must accompany both
 source and binary distributions. No tablebase files are distributed with NGN.
 
-The network's input features come from the Stockfish developers' designs
+The network's design is the Stockfish developers', inputs and layers both
 (Stockfish is GPL-3.0-or-later, LICENSES/Stockfish-GPL.txt). The pawn pairs
 are Stockfish's PP_3Wide feature set. The 50,416 threat inputs are Stockfish's
 FullThreats set of 59,808, without the rows that cannot occur and the second
-row of each pair that always occurs together. The code that computes them, in
-engine/ and trainer/, is NGN's own, and the weights were trained by NGN. The
-16-bucket mirrored king map follows a layout common to current engines.
+row of each pair that always occurs together. The layers after the inputs are
+those of Stockfish 17's network: the two halves of each side's units multiplied
+in pairs, 16 outputs used both squared and clipped with the last one skipping to
+the end, a layer of 32, and eight sets of layers and piece-square outputs chosen
+by the number of pieces. NGN's differ in size (768 units a side), quantization
+and weights. The code that computes all this, in engine/ and trainer/, is NGN's
+own, and the weights were trained by NGN. The 16-bucket mirrored king map
+follows a layout common to current engines.
 
 The source also ships trainer/kb_maps/recipe-v2.json, the king-bucket table that
 0.5.0's network used and 0.6.0's does not. It is the kingBucketTable constant
 from Rodent V by Naman Thanki and Pawel Koziol (GPL-3.0,
 LICENSES/Rodent-V-GPL.txt), credited in the 0.5.0 section below.
 
-The search uses published techniques; see the search-technique
-acknowledgements below. The sections that follow describe earlier releases,
-not 0.6.0.
+The search is NGN's own code with its own tuned settings, but its ideas are
+published ones, and nearly every rule in it is also in Stockfish: aspiration
+windows, razoring, reverse futility, null move with verification, ProbCut,
+internal iterative reductions, late-move, futility, history and exchange pruning,
+singular extensions with multicut, late-move reductions, continuation, capture,
+pawn and correction histories, and stopping early by best-move effort.
+engine/v2_history_feedback.go holds an optional set of history rules, off in
+0.6.0, that follows Stockfish 17's search.cpp and uses its constants, and
+V2_ContHistPruneMul, also off, defaults to Stockfish 17's value. Other engines
+read for ideas are Reckless, PlentyChess, Viridithas, Integral, Hobbes,
+pawnocchio, Crownd and those in the search-technique acknowledgements below. The
+sections that follow describe earlier releases, not 0.6.0.
 
 NGN 0.5.0 contents (2026-12-02)
 The executable contains NGN engine/inference code, the NGN-trained embedded
